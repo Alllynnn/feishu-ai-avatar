@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Interactive initialization wizard and environment doctor for Feishu AI Avatar.
+
+Generates parameterized local configuration under `~/.config/feishu-ai-avatar/`
+(never modifies tracked files in the repository):
+- `config.json`      : Multi-lane inbox, decision gate, live_chat_guard, bot identity
+- `.env`             : Local paths & optional LLM gatekeeper API key (chmod 600)
+- `webhook.json`     : Webhook endpoint + HMAC-SHA256 secret (chmod 600)
+- LaunchAgent plist  : Optional macOS background service under `~/Library/LaunchAgents/`
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import avatar_paths  # noqa: E402
+
+
+def _prompt(label: str, default: str = "", secret: bool = False) -> str:
+    suffix = f" [{default}]" if default and not secret else (" [***]" if default and secret else "")
+    prompt_str = f"{label}{suffix}: "
+    try:
+        if secret:
+            import getpass
+
+            val = getpass.getpass(prompt_str)
+        else:
+            val = input(prompt_str)
+    except EOFError:
+        return default
+    val = val.strip()
+    return val if val else default
+
+
+def _prompt_bool(label: str, default: bool = False) -> bool:
+    hint = "Y/n" if default else "y/N"
+    ans = _prompt(f"{label} ({hint})", "y" if default else "n").lower()
+    if ans in ("y", "yes", "1", "true"):
+        return True
+    if ans in ("n", "no", "0", "false"):
+        return False
+    return default
+
+
+def _write_secure(path: Path, content: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def render_launchagent_plist(
+    *,
+    label: str,
+    python_bin: str,
+    repo_dir: Path,
+    user_home: Path,
+    config_path: Path,
+    state_dir: Path,
+    larkx_dir: Path,
+    log_path: Path,
+) -> str:
+    template_path = REPO_ROOT / "deploy" / "com.feishu-ai-avatar.daemon.plist.template"
+    raw = template_path.read_text(encoding="utf-8")
+    replacements = {
+        "__LAUNCHD_LABEL__": label,
+        "__PYTHON_BIN__": python_bin,
+        "__REPO_DIR__": str(repo_dir.resolve()),
+        "__USER_HOME__": str(user_home.resolve()),
+        "__CONFIG_PATH__": str(config_path.resolve()),
+        "__STATE_DIR__": str(state_dir.resolve()),
+        "__LARKX_DIR__": str(larkx_dir.resolve()),
+        "__LOG_PATH__": str(log_path),
+    }
+    for k, v in replacements.items():
+        raw = raw.replace(k, v)
+    return raw
+
+
+def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
+    print("=== Feishu AI Avatar Doctor ===\n")
+    ok_all = True
+
+    def check(name: str, passed: bool, detail: str, warn_only: bool = False) -> None:
+        nonlocal ok_all
+        tag = "OK  " if passed else ("WARN" if warn_only else "FAIL")
+        if not passed and not warn_only:
+            ok_all = False
+        print(f"[{tag}] {name}: {detail}")
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    check("Python >= 3.10", sys.version_info >= (3, 10), f"{py_ver} ({sys.executable})")
+
+    cfg_exists = config_path.is_file()
+    cfg_data: Dict[str, Any] = {}
+    if cfg_exists:
+        try:
+            cfg_data = json.loads(config_path.read_text(encoding="utf-8"))
+            check("Config JSON", True, str(config_path))
+        except Exception as e:
+            check("Config JSON", False, f"Invalid JSON at {config_path}: {e}")
+    else:
+        check("Config JSON", False, f"Missing {config_path} — run `python3 scripts/setup.py`")
+
+    env_exists = env_path.is_file()
+    env_vals = avatar_paths.load_dotenv_file(env_path) if env_exists else {}
+    check(".env file", env_exists, str(env_path) if env_exists else f"Not found at {env_path}", warn_only=True)
+
+    larkx_dir = avatar_paths.get_larkx_dir(env_vals.get("LARKX_DIR"))
+    larkx_venv = larkx_dir / ".venv" / "bin" / "python"
+    check(
+        "LarkAgentX checkout",
+        larkx_venv.is_file(),
+        f"{larkx_dir} (.venv found)" if larkx_venv.is_file() else f"Not found at {larkx_dir} (set LARKX_DIR)",
+        warn_only=True,
+    )
+    larkx_env_file = larkx_dir / ".env"
+    if larkx_env_file.is_file():
+        lx_env = avatar_paths.load_dotenv_file(larkx_env_file)
+        safe_backend = lx_env.get("LARKX_AGENT_BACKEND", "").lower() == "none"
+        safe_mark_read = lx_env.get("LARKX_MARK_READ", "").lower() == "false"
+        check(
+            "LarkAgentX receive-only safety",
+            safe_backend and safe_mark_read,
+            "LARKX_AGENT_BACKEND=none & LARKX_MARK_READ=false"
+            if (safe_backend and safe_mark_read)
+            else f"Expected LARKX_AGENT_BACKEND=none and LARKX_MARK_READ=false in {larkx_env_file}",
+            warn_only=True,
+        )
+
+    wh_raw = ((cfg_data.get("listener") or {}).get("webhook_config_file")) or str(state_dir / "webhook.json")
+    wh_path = Path(str(wh_raw)).expanduser()
+    check("Webhook config", wh_path.is_file(), str(wh_path) if wh_path.is_file() else f"Missing {wh_path}", warn_only=True)
+
+    lark_cli = shutil.which("lark-cli")
+    check("Official lark-cli (optional bot/API engine)", bool(lark_cli), lark_cli or "Not in PATH (optional)", warn_only=True)
+
+    ffmpeg = shutil.which("ffmpeg")
+    check("ffmpeg (optional multimodal audio/video gate)", bool(ffmpeg), ffmpeg or "Not in PATH (optional)", warn_only=True)
+
+    try:
+        import PIL  # noqa: F401
+
+        pil_ok = True
+    except Exception:
+        pil_ok = False
+    check("Pillow (optional multimodal image gate)", pil_ok, "Installed" if pil_ok else "Not installed (optional)", warn_only=True)
+
+    gate_key = os.environ.get("GATE_API_KEY") or env_vals.get("GATE_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    check(
+        "Layer-2 LLM Gate API Key",
+        bool(gate_key),
+        "Configured" if gate_key else "Not set (will run Layer-1 deterministic rules + fail-open)",
+        warn_only=True,
+    )
+
+    print("")
+    if ok_all:
+        print("Doctor summary: Core setup looks healthy.")
+        return 0
+    print("Doctor summary: Fix FAIL items above and re-run `python3 scripts/setup.py --doctor`.")
+    return 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Interactive setup wizard & doctor for Feishu AI Avatar")
+    parser.add_argument("--state-dir", default=str(avatar_paths.get_state_dir()), help="Target state/config directory")
+    parser.add_argument("--non-interactive", action="store_true", help="Use defaults/flags without interactive prompts")
+    parser.add_argument("--owner-name", default="", help="Your Feishu display name for @mention detection")
+    parser.add_argument("--bot-name", default="AvatarBot", help="Optional Feishu bot display name")
+    parser.add_argument("--larkx-dir", default="", help="Path to local LarkAgentX checkout")
+    parser.add_argument("--webhook-url", default="http://127.0.0.1:8787/webhook/feishu-inbox", help="Agent webhook URL")
+    parser.add_argument("--gate-base-url", default="https://api.openai.com/v1", help="Layer-2 LLM gate base URL")
+    parser.add_argument("--gate-model", default="gpt-4o-mini", help="Layer-2 LLM gate model")
+    parser.add_argument("--install-launchagent", action="store_true", help="Render macOS LaunchAgent plist")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing config.json / webhook.json / .env")
+    parser.add_argument("--doctor", action="store_true", help="Run environment diagnostics only")
+    args = parser.parse_args()
+
+    state_dir = Path(args.state_dir).expanduser()
+    config_path = state_dir / "config.json"
+    env_path = state_dir / ".env"
+    webhook_path = state_dir / "webhook.json"
+
+    if args.doctor:
+        return run_doctor(state_dir, config_path, env_path)
+
+    print("=== Feishu AI Avatar Setup Wizard ===")
+    print(f"State directory: {state_dir}\n")
+
+    default_owner = args.owner_name or os.environ.get("FEISHU_AVATAR_OWNER_NAME") or "YourName"
+    default_larkx = args.larkx_dir or str(avatar_paths.get_larkx_dir())
+    default_bot = args.bot_name or "AvatarBot"
+
+    if args.non_interactive:
+        owner_name = default_owner
+        mention_names = [owner_name]
+        bot_name = default_bot
+        larkx_dir = Path(default_larkx).expanduser()
+        webhook_url = args.webhook_url
+        webhook_secret = secrets.token_hex(24)
+        gate_base_url = args.gate_base_url
+        gate_model = args.gate_model
+        gate_api_key = ""
+        install_la = args.install_launchagent and platform.system() == "Darwin"
+    else:
+        owner_name = _prompt("1. Your Feishu display name (for group @mention matching)", default_owner)
+        extra_mentions = _prompt("   Additional @mention aliases (comma-separated, optional)", "")
+        mention_names: List[str] = [owner_name]
+        for x in extra_mentions.split(","):
+            s = x.strip()
+            if s and s not in mention_names:
+                mention_names.append(s)
+
+        bot_name = _prompt("2. Feishu Bot display name (optional, for dual-identity replies)", default_bot)
+        larkx_dir = Path(_prompt("3. Local LarkAgentX directory", default_larkx)).expanduser()
+        webhook_url = _prompt(
+            "4. Agent wakeup Webhook URL (T3 Code / local bridge / custom HTTP)",
+            args.webhook_url,
+        )
+        webhook_secret = _prompt("   Webhook HMAC-SHA256 secret (Enter to auto-generate)", "") or secrets.token_hex(24)
+        gate_base_url = _prompt("5. Optional Layer-2 LLM Gate Base URL", args.gate_base_url)
+        gate_model = _prompt("   Optional Layer-2 LLM Gate Model", args.gate_model)
+        gate_api_key = _prompt("   Optional Layer-2 LLM Gate API Key (leave empty to skip)", "", secret=True)
+        install_la = (
+            _prompt_bool("6. Generate macOS LaunchAgent plist for background daemon?", default=False)
+            if platform.system() == "Darwin"
+            else False
+        )
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Generate config.json
+    if config_path.is_file() and not args.force:
+        print(f"[SKIP] {config_path} already exists (pass --force to overwrite).")
+    else:
+        example_path = REPO_ROOT / "config" / "feishu-inbox-config.example.json"
+        cfg = json.loads(example_path.read_text(encoding="utf-8"))
+        log_path = (
+            Path.home() / "Library" / "Logs" / "feishu-ai-avatar-daemon.log"
+            if platform.system() == "Darwin"
+            else state_dir / "daemon.log"
+        )
+        cfg["listener"]["owner_name"] = owner_name
+        cfg["listener"]["mention_names"] = mention_names
+        cfg["listener"]["webhook_config_file"] = str(webhook_path)
+        cfg["listener"]["state_file"] = str(state_dir / "cursor.json")
+        cfg["listener"]["push_state_file"] = str(state_dir / "lane-push-state.json")
+        cfg["listener"]["log_file"] = str(log_path)
+        cfg["decision_gate"]["base_url"] = gate_base_url
+        cfg["decision_gate"]["model"] = gate_model
+        cfg["decision_gate"]["env_file"] = str(env_path)
+        cfg["decision_gate"]["log_file"] = str(state_dir / "gate-decisions.log")
+        cfg["owner_bot_dm"]["bot_name"] = bot_name
+        cfg["bot_identity"]["bot_name"] = bot_name
+        cfg["bot_identity"]["mention_names"] = [bot_name]
+        cfg["auto_shard_pool"]["auto_bindings_file"] = str(state_dir / "auto-bindings.json")
+        cfg["pmo_collaboration"]["dispatch_log_file"] = str(state_dir / "dispatch-log.jsonl")
+        config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"[OK]   Wrote {config_path}")
+
+    # 2. Generate .env (chmod 600)
+    if env_path.is_file() and not args.force:
+        print(f"[SKIP] {env_path} already exists (pass --force to overwrite).")
+    else:
+        env_lines = [
+            f"LARKX_DIR={larkx_dir}",
+            f"FEISHU_AVATAR_CONFIG={config_path}",
+            f"FEISHU_AVATAR_STATE_DIR={state_dir}",
+            f"FEISHU_AVATAR_DISPATCH_LOG={state_dir / 'dispatch-log.jsonl'}",
+            f"FEISHU_AVATAR_OWNER_NAME={owner_name}",
+            f"GATE_BASE_URL={gate_base_url}",
+            f"GATE_MODEL={gate_model}",
+            f"GATE_API_KEY={gate_api_key}",
+        ]
+        _write_secure(env_path, "\n".join(env_lines) + "\n", mode=0o600)
+        print(f"[OK]   Wrote {env_path} (mode 600)")
+
+    # 3. Generate webhook.json (chmod 600)
+    if webhook_path.is_file() and not args.force:
+        print(f"[SKIP] {webhook_path} already exists (pass --force to overwrite).")
+    else:
+        wh_obj = {
+            "webhook_url": webhook_url,
+            "secret": webhook_secret,
+            "header_signature_name": "X-Webhook-Signature",
+        }
+        _write_secure(webhook_path, json.dumps(wh_obj, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+        print(f"[OK]   Wrote {webhook_path} (mode 600)")
+
+    # 4. Optional macOS LaunchAgent plist
+    if install_la:
+        label = "com.feishu-ai-avatar.daemon"
+        plist_dest = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+        log_dest = Path.home() / "Library" / "Logs" / "feishu-ai-avatar-daemon.log"
+        plist_content = render_launchagent_plist(
+            label=label,
+            python_bin=sys.executable,
+            repo_dir=REPO_ROOT,
+            user_home=Path.home(),
+            config_path=config_path,
+            state_dir=state_dir,
+            larkx_dir=larkx_dir,
+            log_path=log_dest,
+        )
+        plist_dest.parent.mkdir(parents=True, exist_ok=True)
+        plist_dest.write_text(plist_content, encoding="utf-8")
+        print(f"[OK]   Wrote LaunchAgent plist: {plist_dest}")
+        print(f"       Load it with: launchctl bootstrap gui/$(id -u) {plist_dest}")
+
+    print("\nNext steps:")
+    print("  1. Review ~/.config/feishu-ai-avatar/config.json (add project_routes / bot_identity / force_topic_chat_ids).")
+    print("  2. Copy templates/AGENTS.template.md into your agent workspace as AGENTS.md.")
+    print("  3. Run `python3 scripts/setup.py --doctor` to verify everything is green.")
+    print("  4. Start the daemon: `python3 scripts/feishu_inbox_daemon.py` (or load the macOS LaunchAgent).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

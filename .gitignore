@@ -1,0 +1,65 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+.gate.env
+*.secret
+*.key
+*.pem
+credentials.json
+
+# Local configs & webhook credentials
+config/local*.json
+config/*local*.json
+webhook*.json
+!config/feishu-inbox-config.example.json
+!config/webhook.example.json
+
+# Runtime state, databases & logs
+state/
+logs/
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+*.jsonl
+*.lock
+*.pid
+*.tmp
+cursor*.json
+processed_cursor*.json
+lane-push-state.json
+backfill-state.json
+auto-bindings.json
+ai_sent_msg_ids.txt
+bot-chats-cache.json
+om-id-cache.json
+
+# Media & temporary outputs
+media/
+downloads/
+tmp/
+/tmp/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

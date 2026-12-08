@@ -1,0 +1,6 @@
+{
+  "webhook_url": "http://127.0.0.1:8787/webhook/feishu-inbox",
+  "secret": "replace-with-your-hmac-sha256-webhook-secret",
+  "header_signature_name": "X-Webhook-Signature",
+  "note": "Compatible with T3 Code scheduled-task webhooks, Claude Code / Codex local HTTP bridges, or any custom HTTP listener."
+}
