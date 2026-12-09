@@ -14,7 +14,6 @@ sharded pools, and dedicated VIP direct routes):
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import sqlite3
@@ -32,6 +31,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import avatar_paths  # noqa: E402
 import decision_gate  # noqa: E402
 import larkx_watch  # noqa: E402
+import platform_compat  # noqa: E402
 
 STATE_DIR = avatar_paths.get_state_dir()
 CONFIG_PATH = avatar_paths.get_config_path()
@@ -52,10 +52,10 @@ def _load_json(path: Path, default: Any) -> Any:
 
 
 def _save_json_atomic(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    platform_compat.atomic_write_text(
+        path,
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+    )
 
 
 def _resolve_lane_files(lane: str, cfg: Dict[str, Any]) -> Tuple[Path, Path]:
@@ -186,7 +186,7 @@ def _fetch_recent_chat_context(db_path: Path, chat_id: str, root_id: str, up_to_
     """Read last N messages from local messages.db so stateless shards + new threads never lose context."""
     if not chat_id or not db_path.is_file():
         return []
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+    con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=3.0)
     con.row_factory = sqlite3.Row
     try:
         if root_id:
@@ -541,9 +541,8 @@ def _upsert_topic_binding(
             "reason": "P2P/chat keys are no longer auto-bound permanently to prevent cross-topic routing; only topic:* keys are bound.",
         }
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(BINDINGS_LOCK, "w", encoding="utf-8") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
+    with open(BINDINGS_LOCK, "a+", encoding="utf-8") as lf:
+        with platform_compat.file_lock(lf, exclusive=True):
             data = _load_json(BINDINGS_FILE, {"bindings": {}})
             bindings = data.get("bindings") if isinstance(data, dict) else {}
             if not isinstance(bindings, dict):
@@ -577,8 +576,6 @@ def _upsert_topic_binding(
 
             _save_json_atomic(BINDINGS_FILE, {"bindings": filtered, "updated_at": now_iso})
             return {"ok": True, "key": key, "thread_id": thread_id, "total_bindings": len(filtered)}
-        finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 def cmd_bind(args: argparse.Namespace) -> int:
@@ -656,9 +653,18 @@ def cmd_launch(args: argparse.Namespace) -> int:
         cmd.append(entrypoint)
     cmd.extend(["acp-mcp-call", "t3_thread_launch", json.dumps(payload, ensure_ascii=False)])
 
-    env = dict(os.environ)
+    env = platform_compat.utf8_env()
     env["ELECTRON_RUN_AS_NODE"] = "1"
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=45)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=45,
+        **platform_compat.subprocess_hidden_kwargs(),
+    )
     raw_out = (proc.stdout or "").strip()
     raw_err = (proc.stderr or "").strip()
 
@@ -782,6 +788,7 @@ def cmd_ack(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    platform_compat.ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Concurrent-safe router state helper")
     parser.add_argument("--config", default=str(CONFIG_PATH))
     sub = parser.add_subparsers(dest="cmd", required=True)

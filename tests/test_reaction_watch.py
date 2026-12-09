@@ -101,7 +101,7 @@ class TestReactionWatch(unittest.TestCase):
                 "group_oc_chat_ids": {self.product_group_chat: "oc_test_group_001"},
             },
             "decision_gate": {
-                "log_file": "/tmp/test-reaction-gate.log",
+                "log_file": str(Path(tempfile.gettempdir()) / "test-reaction-gate.log"),
                 "system_ignore_chat_ids": ["9990001"],
                 "system_ignore_names": ["飞书团队"],
             },

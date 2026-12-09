@@ -11,8 +11,8 @@ import json
 import mimetypes
 import os
 import re
+import shlex
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -27,6 +27,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import avatar_paths  # noqa: E402
+import platform_compat  # noqa: E402
 
 DEFAULT_LARKX_DIR = avatar_paths.get_larkx_dir()
 
@@ -88,8 +89,8 @@ class EnvConfig:
         self.cred_path = self.data_dir / "credentials.json"
         self.log_path = self.data_dir / "listen.log"
         self.health_path = self.data_dir / "listener_health.json"
-        venv_py = self.larkx_dir / ".venv" / "bin" / "python"
-        self.venv_python = venv_py if venv_py.is_file() else Path(sys.executable)
+        self.pid_path = self.data_dir / "listener.pid"
+        self.venv_python = platform_compat.find_venv_python(self.larkx_dir)
 
     def my_user_id(self) -> str:
         if not self.cred_path.is_file():
@@ -116,14 +117,250 @@ def format_ts(ts: Any) -> str:
 def open_ro_db(db_path: Path) -> sqlite3.Connection:
     if not db_path.is_file():
         raise FileNotFoundError(f"messages.db not found at {db_path}")
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=5.0)
     con.row_factory = sqlite3.Row
     return con
 
 
-def find_listener_procs() -> List[Dict[str, Any]]:
-    """Return active `larkx.cli listen` processes without matching ourselves."""
-    out = subprocess.check_output(["ps", "-eo", "pid=,args="], text=True)
+_PYTHON_EXE_RE = re.compile(r"^pythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_PYTHON_VALUE_FLAGS = {"-W", "-X", "--check-hash-based-pycs"}
+
+
+def _exe_basename_lower(path_or_name: str) -> str:
+    raw = str(path_or_name or "").strip().strip('"').strip("'")
+    if not raw:
+        return ""
+    return re.split(r"[\\/]", raw)[-1].lower()
+
+
+def _parse_windows_argv(cmd: str) -> List[str]:
+    """Tokenize a Windows CommandLine string following Win32 quoting rules."""
+    tokens: List[str] = []
+    buf: List[str] = []
+    in_quotes = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch.isspace() and not in_quotes:
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        if ch == "\\":
+            bs_count = 0
+            while i < n and cmd[i] == "\\":
+                bs_count += 1
+                i += 1
+            if i < n and cmd[i] == '"':
+                buf.append("\\" * (bs_count // 2))
+                if bs_count % 2 == 1:
+                    buf.append('"')
+                else:
+                    in_quotes = not in_quotes
+                i += 1
+            else:
+                buf.append("\\" * bs_count)
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append("".join(buf))
+    # Strip any remaining single-quote wrappers (e.g. PowerShell-quoted tokens)
+    cleaned: List[str] = []
+    for tok in tokens:
+        if len(tok) >= 2 and tok[0] == "'" and tok[-1] == "'":
+            cleaned.append(tok[1:-1])
+        else:
+            cleaned.append(tok)
+    return cleaned
+
+
+def _parse_cmdline_argv(cmd: str, *, is_windows: bool) -> List[str]:
+    raw = str(cmd or "").strip()
+    if not raw:
+        return []
+    if is_windows:
+        return _parse_windows_argv(raw)
+    try:
+        return shlex.split(raw, posix=True)
+    except ValueError:
+        return [t.strip('"').strip("'") for t in raw.split()]
+
+
+def _first_positional(args: List[str]) -> str:
+    for tok in args:
+        if not tok:
+            continue
+        if tok == "--":
+            return ""
+        if tok.startswith("-"):
+            continue
+        return tok
+    return ""
+
+
+def _has_agent_flag(args: List[str]) -> bool:
+    for tok in args:
+        clean = tok.strip('"').strip("'")
+        if clean == "--agent" or clean.startswith("--agent="):
+            return True
+    return False
+
+
+def _classify_listener_proc(
+    cmd: str,
+    *,
+    exe_name: str = "",
+    exe_path: str = "",
+    is_windows: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Verify a process is a genuine `larkx.cli listen` or `lark listen` entrypoint.
+
+    Strictly checks the executable name/path and parsed argv so wrapper shells
+    (PowerShell/cmd/sh), `python -c`, and `larkx_watch.py` are never misidentified.
+    Returns `{"has_agent": bool}` on match, or `None` otherwise.
+    """
+    argv = _parse_cmdline_argv(cmd, is_windows=is_windows)
+    if not argv:
+        return None
+
+    proc_exe = _exe_basename_lower(exe_path) or _exe_basename_lower(exe_name)
+    argv0_exe = _exe_basename_lower(argv[0])
+    actual_exe = proc_exe or argv0_exe
+
+    # Case 1: Direct `lark` / `lark.exe` console entrypoint
+    if actual_exe in ("lark", "lark.exe"):
+        sub_args = argv[1:]
+        if _first_positional(sub_args) == "listen":
+            return {"has_agent": _has_agent_flag(sub_args)}
+        return None
+
+    # Case 2: Python interpreter running `-m larkx.cli listen` or console script `.../lark listen`
+    if _PYTHON_EXE_RE.match(actual_exe):
+        i = 1
+        while i < len(argv):
+            tok = argv[i]
+            if tok == "-c":
+                return None
+            if tok == "-m":
+                if i + 1 < len(argv) and argv[i + 1] == "larkx.cli":
+                    mod_args = argv[i + 2 :]
+                    if _first_positional(mod_args) == "listen":
+                        return {"has_agent": _has_agent_flag(mod_args)}
+                return None
+            if tok in _PYTHON_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            # First positional arg to python is a script path: only accept `lark` console wrapper
+            script_base = _exe_basename_lower(tok)
+            if script_base in ("lark", "lark.exe", "lark-script.py"):
+                sub_args = argv[i + 1 :]
+                if _first_positional(sub_args) == "listen":
+                    return {"has_agent": _has_agent_flag(sub_args)}
+            return None
+        return None
+
+    return None
+
+
+def _read_listener_pid_info(pid_path: Optional[Path]) -> Optional[Dict[str, Any]]:
+    """Read diagnostic metadata from `listener.pid` (never used as termination authority)."""
+    if pid_path is None or not pid_path.is_file():
+        return None
+    try:
+        raw = pid_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
+            return None
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                pid_val = int(data.get("pid") or 0)
+                if pid_val > 0:
+                    return {**data, "pid": pid_val, "alive": platform_compat.is_pid_alive(pid_val)}
+                return None
+        pid_val = int(raw.splitlines()[0].strip())
+        if pid_val > 0:
+            return {"pid": pid_val, "alive": platform_compat.is_pid_alive(pid_val)}
+    except Exception:
+        return None
+    return None
+
+
+def _find_listener_procs_windows(pid_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    me = os.getpid()
+    found: List[Dict[str, Any]] = []
+    ps_cmd = (
+        "Get-CimInstance Win32_Process "
+        "| Where-Object { $_.CommandLine -and ($_.CommandLine -match 'larkx\\.cli' -or $_.CommandLine -match 'lark') } "
+        "| Select-Object ProcessId, Name, ExecutablePath, CommandLine "
+        "| ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
+            timeout=15,
+            **platform_compat.subprocess_hidden_kwargs(),
+        )
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:200]
+            print(f"WARN find_listener_procs: CIM query failed ({err_msg})", file=sys.stderr)
+            return []
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                pid = int(item.get("ProcessId") or 0)
+            except (TypeError, ValueError):
+                continue
+            if pid <= 0 or pid == me:
+                continue
+            cmd = str(item.get("CommandLine") or "").strip()
+            exe_name = str(item.get("Name") or "").strip()
+            exe_path = str(item.get("ExecutablePath") or "").strip()
+            matched = _classify_listener_proc(
+                cmd,
+                exe_name=exe_name,
+                exe_path=exe_path,
+                is_windows=True,
+            )
+            if matched is not None:
+                found.append({"pid": pid, "cmd": cmd, "has_agent": bool(matched["has_agent"])})
+    except Exception as e:
+        print(f"WARN find_listener_procs: CIM query error ({e})", file=sys.stderr)
+        return []
+    return found
+
+
+def find_listener_procs(pid_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Return verified active `larkx.cli listen` / `lark listen` processes without matching ourselves."""
+    if platform_compat.IS_WINDOWS:
+        return _find_listener_procs_windows(pid_path=pid_path)
+
+    out = subprocess.check_output(
+        ["ps", "-eo", "pid=,args="],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     me = os.getpid()
     found: List[Dict[str, Any]] = []
     for line in out.splitlines():
@@ -140,21 +377,16 @@ def find_listener_procs() -> List[Dict[str, Any]]:
         if pid == me:
             continue
         cmd = parts[1]
-        if "larkx_watch.py" in cmd:
-            continue
-        # Match `python -m larkx.cli listen` or `.../bin/lark listen`
-        if ("larkx.cli" in cmd and re.search(r"\blisten\b", cmd)) or re.search(
-            r"/bin/lark\s+listen\b", cmd
-        ):
-            has_agent = bool(re.search(r"(^|\s)--agent(\s|$)", cmd))
-            found.append({"pid": pid, "cmd": cmd, "has_agent": has_agent})
+        matched = _classify_listener_proc(cmd, is_windows=False)
+        if matched is not None:
+            found.append({"pid": pid, "cmd": cmd, "has_agent": bool(matched["has_agent"])})
     return found
 
 
 def run_larkx_py(
     cfg: EnvConfig, code: str, payload: Optional[Dict[str, Any]] = None, timeout: int = 60
 ) -> Tuple[int, str, str]:
-    env = os.environ.copy()
+    env = platform_compat.utf8_env()
     env["PYTHONPATH"] = str(cfg.larkx_dir) + (
         os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
     )
@@ -164,8 +396,11 @@ def run_larkx_py(
         env=env,
         input=json.dumps(payload, ensure_ascii=False) if payload is not None else None,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=timeout,
+        **platform_compat.subprocess_hidden_kwargs(),
     )
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -208,7 +443,7 @@ def format_event_line(row: sqlite3.Row, max_chars: int = 400) -> str:
 # Subcommand: status
 # ---------------------------------------------------------------------------
 def cmd_status(cfg: EnvConfig, args: argparse.Namespace) -> int:
-    procs = find_listener_procs()
+    procs = find_listener_procs(pid_path=cfg.pid_path)
     db_info: Dict[str, Any] = {"exists": cfg.db_path.is_file(), "path": str(cfg.db_path)}
     if cfg.db_path.is_file():
         con = open_ro_db(cfg.db_path)
@@ -265,10 +500,11 @@ def cmd_status(cfg: EnvConfig, args: argparse.Namespace) -> int:
         },
         "listener_running": len(procs) > 0,
         "listener_procs": procs,
+        "listener_pid_file": _read_listener_pid_info(cfg.pid_path),
         "listener_health": health_info,
         "db": db_info,
         "auth": auth_info,
-        "lark_cli_path": shutil.which("lark-cli"),
+        "lark_cli_path": platform_compat.find_lark_cli(),
     }
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -278,7 +514,7 @@ def cmd_status(cfg: EnvConfig, args: argparse.Namespace) -> int:
 # Subcommand: ensure-listener / stop-listener
 # ---------------------------------------------------------------------------
 def cmd_ensure_listener(cfg: EnvConfig, args: argparse.Namespace) -> int:
-    procs = find_listener_procs()
+    procs = find_listener_procs(pid_path=cfg.pid_path)
     for p in procs:
         if p["has_agent"]:
             print(
@@ -336,7 +572,7 @@ def cmd_ensure_listener(cfg: EnvConfig, args: argparse.Namespace) -> int:
                     "ok": False,
                     "status": "AUTH_EXPIRED",
                     "message": auth_res.get("message"),
-                    "action": f"cd {cfg.larkx_dir} && .venv/bin/python -m larkx.cli auth qr",
+                    "action": f"cd {cfg.larkx_dir} && {cfg.venv_python} -m larkx.cli auth qr",
                 },
                 ensure_ascii=False,
             ),
@@ -347,7 +583,7 @@ def cmd_ensure_listener(cfg: EnvConfig, args: argparse.Namespace) -> int:
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     start_offset = cfg.log_path.stat().st_size if cfg.log_path.is_file() else 0
 
-    env = os.environ.copy()
+    env = platform_compat.utf8_env()
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONPATH"] = str(cfg.larkx_dir) + (
         os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
@@ -361,9 +597,19 @@ def cmd_ensure_listener(cfg: EnvConfig, args: argparse.Namespace) -> int:
             stdin=subprocess.DEVNULL,
             stdout=log_f,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
             close_fds=True,
+            **platform_compat.subprocess_hidden_kwargs(detached=True),
         )
+    try:
+        pid_meta = {
+            "pid": proc.pid,
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+            "exe": str(cfg.venv_python),
+            "cmd_marker": "larkx.cli listen",
+        }
+        platform_compat.atomic_write_text(cfg.pid_path, json.dumps(pid_meta, ensure_ascii=False, indent=2) + "\n")
+    except OSError:
+        pass
 
     deadline = time.time() + max(3.0, float(args.wait_secs))
     connected = False
@@ -397,6 +643,12 @@ def cmd_ensure_listener(cfg: EnvConfig, args: argparse.Namespace) -> int:
         )
         return 0
 
+    if proc.poll() is not None:
+        try:
+            cfg.pid_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     print(
         json.dumps(
             {
@@ -414,32 +666,32 @@ def cmd_ensure_listener(cfg: EnvConfig, args: argparse.Namespace) -> int:
 
 
 def cmd_stop_listener(cfg: EnvConfig, args: argparse.Namespace) -> int:
-    procs = find_listener_procs()
+    procs = find_listener_procs(pid_path=cfg.pid_path)
     if not procs:
+        try:
+            cfg.pid_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         print(json.dumps({"ok": True, "status": "NOT_RUNNING"}, ensure_ascii=False))
         return 0
     stopped: List[int] = []
     for p in procs:
-        try:
-            os.kill(p["pid"], signal.SIGTERM)
-            stopped.append(p["pid"])
-        except ProcessLookupError:
-            pass
-    deadline = time.time() + 3.0
-    still = [p["pid"] for p in find_listener_procs()]
-    while still and time.time() < deadline:
-        time.sleep(0.25)
-        still = [p["pid"] for p in find_listener_procs()]
+        pid = int(p["pid"])
+        platform_compat.terminate_pid(pid, force=False, timeout=3.0)
+        stopped.append(pid)
+    still = [int(p["pid"]) for p in find_listener_procs(pid_path=cfg.pid_path)]
     killed: List[int] = []
     if still and getattr(args, "force", False):
         for pid in still:
-            try:
-                os.kill(pid, signal.SIGKILL)
-                killed.append(pid)
-            except ProcessLookupError:
-                pass
+            platform_compat.terminate_pid(pid, force=True, timeout=2.0)
+            killed.append(pid)
         time.sleep(0.3)
-        still = [p["pid"] for p in find_listener_procs()]
+        still = [int(p["pid"]) for p in find_listener_procs(pid_path=cfg.pid_path)]
+    if not still:
+        try:
+            cfg.pid_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     print(
         json.dumps(
             {
@@ -569,7 +821,7 @@ def cmd_resolve(cfg: EnvConfig, args: argparse.Namespace) -> int:
             result["remote_error"] = (err or out).strip()
 
     if args.with_oc:
-        lark_cli = shutil.which("lark-cli")
+        lark_cli = platform_compat.find_lark_cli()
         if not lark_cli:
             result["oc_error"] = "lark-cli not found on PATH"
         else:
@@ -589,8 +841,12 @@ def cmd_resolve(cfg: EnvConfig, args: argparse.Namespace) -> int:
                     "--json",
                 ],
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=platform_compat.utf8_env(),
                 capture_output=True,
                 timeout=30,
+                **platform_compat.subprocess_hidden_kwargs(),
             )
             if proc.returncode == 0:
                 try:
@@ -663,9 +919,8 @@ def _load_state(path: Path) -> Optional[int]:
 
 
 def _save_state(path: Path, last_id: int, chat_ids: List[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
-    tmp.write_text(
+    platform_compat.atomic_write_text(
+        path,
         json.dumps(
             {
                 "last_id": last_id,
@@ -676,9 +931,7 @@ def _save_state(path: Path, last_id: int, chat_ids: List[str]) -> None:
             indent=2,
         )
         + "\n",
-        encoding="utf-8",
     )
-    os.replace(tmp, path)
 
 
 def _detect_my_names(db_path: Path, my_uid: str) -> List[str]:
@@ -852,7 +1105,7 @@ def cmd_watch(cfg: EnvConfig, args: argparse.Namespace) -> int:
 
     while True:
         if not args.no_listener_check:
-            procs = find_listener_procs()
+            procs = find_listener_procs(pid_path=cfg.pid_path)
             if not procs:
                 print("LISTENER_DOWN: larkx.cli listen is not running", flush=True)
                 return 2
@@ -1128,7 +1381,7 @@ def _update_db_message_content(
 
 def _refetch_via_lark_cli(row: Dict[str, Any], timeout: int = 20) -> Dict[str, Any]:
     """Secondary fallback: pull real message body via `lark-cli im +messages-search --as user`."""
-    lark_cli = shutil.which("lark-cli")
+    lark_cli = platform_compat.find_lark_cli()
     if not lark_cli:
         return {"ok": False, "source": "lark_cli", "error": "lark-cli not found"}
     ct = int(row.get("create_time") or 0)
@@ -1161,7 +1414,16 @@ def _refetch_via_lark_cli(row: Dict[str, Any], timeout: int = 20) -> Dict[str, A
         cmd.extend(["--chat-type", "group"])
 
     try:
-        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        proc = subprocess.run(
+            cmd,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
+            capture_output=True,
+            timeout=timeout,
+            **platform_compat.subprocess_hidden_kwargs(),
+        )
     except Exception as e:
         return {"ok": False, "source": "lark_cli", "error": str(e)}
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -1322,13 +1584,15 @@ def cmd_refetch(cfg: EnvConfig, args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 SYNC_ACTIVE_LARKX_PY = r"""
 import json, sqlite3, sys, time
+from pathlib import Path
 import requests
 from larkx.auth import AuthExpired, LarkAuth
 from larkx.client import LarkClient
 from larkx.storage import Storage
 
 req = json.loads(sys.stdin.read())
-db_path = str(req["db_path"])
+db_path = Path(str(req["db_path"])).resolve()
+db_ro_uri = f"{db_path.as_uri()}?mode=ro"
 feed_count = max(1, int(req.get("feed_count") or 40))
 max_chats = max(1, int(req.get("max_chats") or 6))
 max_positions = max(1, int(req.get("max_positions_per_chat") or 20))
@@ -1394,7 +1658,7 @@ if missing_priority:
         pass
 
 # Local SQLite read-only pass for positions, recent interior gaps, and name caches
-con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+con = sqlite3.connect(db_ro_uri, uri=True, timeout=5.0)
 con.row_factory = sqlite3.Row
 local_max_pos = {}
 local_chat_names = {}
@@ -1557,7 +1821,7 @@ for idx, item in enumerate(selected):
         continue
 
     # Check which msg_ids already exist in DB to separate truly new inserts from in-place position updates
-    con_check = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    con_check = sqlite3.connect(db_ro_uri, uri=True, timeout=5.0)
     try:
         existing_mids = {
             str(r[0])
@@ -1667,9 +1931,8 @@ def _save_empty_positions_cache(
         return
     try:
         items = sorted(cache.items(), key=lambda kv: int(kv[1]), reverse=True)[:max_entries]
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = state_file.with_suffix(f"{state_file.suffix}.{os.getpid()}.tmp")
-        tmp.write_text(
+        platform_compat.atomic_write_text(
+            state_file,
             json.dumps(
                 {
                     "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -1679,9 +1942,7 @@ def _save_empty_positions_cache(
                 indent=2,
             )
             + "\n",
-            encoding="utf-8",
         )
-        os.replace(tmp, state_file)
     except Exception:
         pass
 
@@ -1744,14 +2005,14 @@ def sync_active_chats(
 
 
 SYNC_REACTIONS_LARKX_PY = r"""
-import json, sqlite3, sys, time
+import json, os, sqlite3, sys, time
 from pathlib import Path
 from larkx.auth import AuthExpired, LarkAuth
 from larkx.client import LarkClient
 from larkx.storage import Storage
 
 payload = json.loads(sys.stdin.read())
-db_path = Path(payload["db_path"])
+db_path = Path(payload["db_path"]).resolve()
 lookback_secs = max(60, int(payload.get("lookback_secs") or 86400))
 max_messages = max(1, min(100, int(payload.get("max_messages") or 30)))
 ignore_chat_ids = {str(x) for x in (payload.get("ignore_chat_ids") or []) if str(x).strip()}
@@ -1765,7 +2026,7 @@ cutoff_s = now_s - lookback_secs
 # Select candidate recent messages:
 # 1) All recent outgoing P2P/group messages (our own / AI replies)
 # 2) Recent bot-authored messages in owner_bot_dm or groups (for quick approval reactions)
-con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+con = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)
 con.row_factory = sqlite3.Row
 try:
     rows = con.execute(
@@ -1954,7 +2215,7 @@ from larkx.media import download, extract_resource_key, message_resource_url
 from larkx.proto import proto_pb2 as P
 
 req = json.loads(sys.stdin.read())
-db_path = req["db_path"]
+db_path = Path(req["db_path"]).resolve()
 msg_id = req.get("msg_id")
 db_id = req.get("db_id")
 out_dir = Path(req["out_dir"])
@@ -1962,7 +2223,7 @@ prefix = req.get("prefix") or ""
 max_files = int(req.get("max_files") or 0)
 max_bytes = int(req.get("max_bytes") or 0)
 
-con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+con = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)
 con.row_factory = sqlite3.Row
 if db_id is not None:
     row = con.execute("SELECT * FROM messages WHERE id = ?", (int(db_id),)).fetchone()
@@ -2477,9 +2738,7 @@ def _record_ai_sent_id(msg_id: str) -> None:
             existing.append(mid)
         if len(existing) > 2000:
             existing = existing[-2000:]
-        tmp = AI_SENT_IDS_FILE.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text("\n".join(existing) + "\n", encoding="utf-8")
-        os.replace(tmp, AI_SENT_IDS_FILE)
+        platform_compat.atomic_write_text(AI_SENT_IDS_FILE, "\n".join(existing) + "\n")
     except OSError:
         pass
 
@@ -2782,7 +3041,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         return 0
 
     # backend == "lark-cli"
-    lark_cli = shutil.which("lark-cli")
+    lark_cli = platform_compat.find_lark_cli()
     if not lark_cli:
         print("Error: lark-cli not found on PATH.", file=sys.stderr)
         return 1
@@ -2804,7 +3063,16 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         ]
         if args.idempotency_key:
             cmd.extend(["--idempotency-key", args.idempotency_key[:50]])
-        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=60)
+        proc = subprocess.run(
+            cmd,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
+            capture_output=True,
+            timeout=60,
+            **platform_compat.subprocess_hidden_kwargs(),
+        )
         if proc.returncode != 0:
             print((proc.stderr or proc.stdout).strip(), file=sys.stderr)
             return proc.returncode
@@ -2892,7 +3160,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("download-media", help="Download IMAGE/FILE/AUDIO/MEDIA or POST inline images via LarkAgentX")
     sp.add_argument("--msg-id", default=None, help="Numeric Feishu msg_id")
     sp.add_argument("--db-id", type=int, default=None, help="SQLite row id in messages.db")
-    sp.add_argument("--out-dir", default="/tmp/larkx-media")
+    sp.add_argument(
+        "--out-dir",
+        default=str(Path(tempfile.gettempdir()) / "larkx-media") if platform_compat.IS_WINDOWS else "/tmp/larkx-media",
+    )
     sp.add_argument("--prefix", default="")
     sp.set_defaults(fn=cmd_download_media)
 
@@ -2941,6 +3212,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    platform_compat.ensure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args()
     cfg = EnvConfig(args.larkx_dir)

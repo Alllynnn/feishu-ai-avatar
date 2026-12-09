@@ -31,6 +31,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import avatar_paths  # noqa: E402
+import platform_compat  # noqa: E402
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
@@ -307,7 +308,7 @@ def is_ai_or_bot_active_topic(
 
     con: Optional[sqlite3.Connection] = None
     if db_path.is_file():
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+        con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=3.0)
         con.row_factory = sqlite3.Row
     try:
         if con is not None and row_id > 0 and (not root_id and not parent_id and not scope):
@@ -491,7 +492,7 @@ def _load_gate_config(config_path: Optional[Path]) -> Dict[str, Any]:
 def _fetch_recent_context(db_path: Path, chat_id: str, before_id: int, limit: int = 5) -> List[Dict[str, str]]:
     if not db_path.is_file():
         return []
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+    con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=3.0)
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute(
@@ -640,7 +641,7 @@ def _fetch_media_metadata(db_path: Path, row: Dict[str, Any]) -> Dict[str, Any]:
         msg_id = str(row.get("msg_id") or "").strip()
         con: Optional[sqlite3.Connection] = None
         try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+            con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=3.0)
             con.row_factory = sqlite3.Row
             rec = None
             if row_id > 0:
@@ -714,7 +715,11 @@ def _probe_media_duration_secs(path: Path, timeout_secs: float = 4.0) -> float:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
             timeout=timeout_secs,
+            **platform_compat.subprocess_hidden_kwargs(),
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return max(0.0, float(proc.stdout.strip()))
@@ -856,7 +861,11 @@ def _encode_audio_part(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
             timeout=tc_timeout,
+            **platform_compat.subprocess_hidden_kwargs(),
         )
         if proc.returncode != 0 or not out_mp3.is_file() or out_mp3.stat().st_size <= 0:
             return None, 0, "audio_transcode_failed"
@@ -939,7 +948,11 @@ def _encode_video_part(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
             timeout=tc_timeout,
+            **platform_compat.subprocess_hidden_kwargs(),
         )
         if proc.returncode != 0 or not out_mp4.is_file() or out_mp4.stat().st_size <= 0:
             return None, 0, "video_transcode_failed"
@@ -2091,6 +2104,8 @@ def evaluate_reaction_row(
 
 def main() -> int:
     import argparse
+
+    platform_compat.ensure_utf8_stdio()
 
     parser = argparse.ArgumentParser(
         description="Two-layer Feishu AI Avatar decision gatekeeper (0ms rules + optional LLM/multimodal gate)."
