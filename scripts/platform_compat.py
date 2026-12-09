@@ -34,6 +34,8 @@ _DEFAULT_REPLACE_BACKOFFS = (0.03, 0.08, 0.18, 0.35, 0.60)
 # Win32 constants (defined explicitly so cross-platform unit tests work on POSIX too)
 _WIN32_CREATE_NO_WINDOW = 0x08000000
 _WIN32_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_WIN32_STARTF_USESHOWWINDOW = 0x00000001
+_WIN32_SW_HIDE = 0
 _WIN32_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _WIN32_STILL_ACTIVE = 259
 _WIN32_ERROR_ACCESS_DENIED = 5
@@ -222,6 +224,8 @@ def subprocess_hidden_kwargs(*, detached: bool = False) -> Dict[str, Any]:
     - Short commands use `CREATE_NO_WINDOW`.
     - Detached background daemons use `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`
       (NEVER combines `DETACHED_PROCESS` and `CREATE_NO_WINDOW`, which Win32 forbids).
+    - Also attaches `STARTUPINFO` with `STARTF_USESHOWWINDOW` + `SW_HIDE` whenever
+      `subprocess.STARTUPINFO` is available for double protection against console flashes.
     On POSIX:
     - Short commands return `{}`; detached processes return `{"start_new_session": True}`.
     """
@@ -229,10 +233,29 @@ def subprocess_hidden_kwargs(*, detached: bool = False) -> Dict[str, Any]:
         no_win = getattr(subprocess, "CREATE_NO_WINDOW", _WIN32_CREATE_NO_WINDOW)
         new_grp = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", _WIN32_CREATE_NEW_PROCESS_GROUP)
         flags = (no_win | new_grp) if detached else no_win
-        return {"creationflags": flags}
+        kwargs: Dict[str, Any] = {"creationflags": flags}
+        startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+        if startupinfo_cls is not None:
+            si = startupinfo_cls()
+            si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", _WIN32_STARTF_USESHOWWINDOW)
+            si.wShowWindow = getattr(subprocess, "SW_HIDE", _WIN32_SW_HIDE)
+            kwargs["startupinfo"] = si
+        return kwargs
     if detached:
         return {"start_new_session": True}
     return {}
+
+
+def is_windows_admin() -> bool:
+    """Return True when the current process is running elevated (Administrator) on Windows."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+    except Exception:
+        return False
 
 
 def utf8_env(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:

@@ -38,6 +38,21 @@ if ([string]::IsNullOrWhiteSpace($StateDir)) {
 }
 $LogFile = Join-Path $StateDir "daemon.log"
 
+function Test-IsAdministrator {
+    try {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+if (Test-IsAdministrator) {
+    Write-Host "[WARN] Detected elevated Administrator PowerShell! Please run this script from a standard (non-admin) PowerShell window."
+    Write-Host "[WARN] Starting the daemon or LarkAgentX from an Administrator terminal can create elevated orphan processes that standard-user CIM queries cannot inspect or stop."
+}
+
 function Invoke-Schtasks {
     param(
         [string[]]$Arguments,

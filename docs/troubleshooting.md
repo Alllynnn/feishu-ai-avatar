@@ -147,3 +147,50 @@ powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Unins
 - 若企业杀毒软件持续拦截 `pythonw.exe` 或 `LarkAgentX\.venv\Scripts\python.exe`：
   1. 将仓库目录与 `%USERPROFILE%\.config\feishu-ai-avatar\` 加入本地排除目录（需遵循公司 IT 安全策略）；
   2. 先在前台终端运行 `python scripts\setup.py --doctor` 与 `python scripts\feishu_inbox_daemon.py` 确认报错详情。
+
+### 8.5 Windows 管理员终端权限坑（普通终端无法探测/停止旧监听进程）
+
+**症状**：运行 `python scripts\larkx_watch.py status` 显示 `"listener_running": false`，但 `listener_pid_file.alive` 为 `true`，或者守护进程无法停止旧的 `larkx.cli listen` 进程。
+
+**原因**：此前曾在**管理员权限（Elevated / Administrator）PowerShell** 中启动过 `LarkAgentX` 或守护进程。受 Windows 安全边界限制，普通用户权限终端执行的 `Get-CimInstance Win32_Process` 读取不到高权限进程的 `CommandLine`，而出于安全红线 `larkx_watch.py` 绝不会盲杀未经命令行校验的 PID。
+
+**解决**：
+1. 在原**管理员 PowerShell** 中先彻底停止旧进程：
+   ```powershell
+   python scripts\larkx_watch.py stop-listener --force
+   ```
+2. 关闭管理员终端，改用**普通用户权限 PowerShell** 重新注册并启动守护任务：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Install
+   python scripts\setup.py --doctor
+   ```
+
+---
+
+## 9. 上游标准 `larkx 2.1.0` 与增强版能力差异说明
+
+本仓库默认开箱兼容官方上游 `LarkAgentX (larkx 2.1.0)`：
+
+- **健康检查自动降级**：标准上游 `larkx 2.1.0` 不会生成 `listener_health.json`。守护进程检测到该文件从未生成过时，会自动降级为进程存活 + `listen.log` 异常（`AUTH_EXPIRED` / `readonly database`）校验，绝不会在运行 180 秒后误判并循环重启正常存活的监听器。
+- **可选增强能力开关**：`listener.incremental_backfill.enabled`（依赖 `pull_active_feed` / `get_chats_info`）和 `reaction_watch.fallback_poll.enabled`（依赖 `pull_reactions` / `save_reaction`）在 `config/feishu-inbox-config.example.json` 中默认关闭。
+- **自动能力探测**：运行 `setup.py` 会只读扫描本地 `LarkAgentX` 包目录（不导入执行代码）并自动按实测能力设置默认开关；运行 `python3 scripts/setup.py --doctor`（Windows 用 `python`）可随时查看当前探测到的能力级别（`standard upstream` vs `enhanced`）以及配置是否存在不匹配项。
+
+---
+
+## 10. T3 Code Webhook 单主控复用 & 切换前停用旧定时巡检任务
+
+### 10.1 T3 Code Webhook 侧边栏不停新建重复主控线程
+
+**原因**：创建 Webhook Scheduled Task 时未开启单线程复用开关。
+
+**解决**：在 T3 Code 中配置该 Webhook Scheduled Task 时，务必开启 **`freshSession: true`（复用同一主控线程）**，让每次飞书新消息唤醒都在同一主控线程中以干净上下文快速派单，避免侧边栏出现大量重复主控线程。
+
+### 10.2 双通道重复回复（旧定时巡检任务未停用）
+
+**症状**：上线实时守护后，同一条飞书消息收到两次 AI 回复，或出现旧风格回复。
+
+**原因**：本地此前配置过定时轮询脚本/任务（例如 `~/.codex/automations/` 下含 `lark` / `feishu` 关键字的 `.toml` 自动化任务），与新的实时 WebSocket 守护同时在线。
+
+**解决**：
+1. 运行 `python3 scripts/setup.py --doctor`（Windows 用 `python`），查看 `Conflicting legacy polling automations` 检查项是否给出 `[WARN]`；
+2. 在启用实时守护前，先暂停或停用所有旧的飞书定时巡检任务，再启动 `feishu_inbox_daemon.py`。

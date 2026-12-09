@@ -208,17 +208,27 @@ class TestWindowsCompat(unittest.TestCase):
         win_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         win_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         win_detached_process = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        win_use_show = getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+        win_sw_hide = getattr(subprocess, "SW_HIDE", 0)
 
         with mock.patch.object(platform_compat, "IS_WINDOWS", True):
             short_kw = platform_compat.subprocess_hidden_kwargs(detached=False)
-            self.assertEqual(short_kw, {"creationflags": win_no_window})
+            self.assertEqual(short_kw["creationflags"], win_no_window)
             self.assertEqual(short_kw["creationflags"] & win_detached_process, 0)
+            if hasattr(subprocess, "STARTUPINFO"):
+                self.assertIn("startupinfo", short_kw)
+                self.assertTrue(short_kw["startupinfo"].dwFlags & win_use_show)
+                self.assertEqual(short_kw["startupinfo"].wShowWindow, win_sw_hide)
 
             detached_kw = platform_compat.subprocess_hidden_kwargs(detached=True)
-            self.assertEqual(detached_kw, {"creationflags": win_no_window | win_new_group})
+            self.assertEqual(detached_kw["creationflags"], win_no_window | win_new_group)
             self.assertNotIn("start_new_session", detached_kw)
             # Win32 forbids combining DETACHED_PROCESS with CREATE_NO_WINDOW
             self.assertEqual(detached_kw["creationflags"] & win_detached_process, 0)
+            if hasattr(subprocess, "STARTUPINFO"):
+                self.assertIn("startupinfo", detached_kw)
+                self.assertTrue(detached_kw["startupinfo"].dwFlags & win_use_show)
+                self.assertEqual(detached_kw["startupinfo"].wShowWindow, win_sw_hide)
 
         with mock.patch.object(platform_compat, "IS_WINDOWS", False):
             self.assertEqual(platform_compat.subprocess_hidden_kwargs(detached=False), {})
