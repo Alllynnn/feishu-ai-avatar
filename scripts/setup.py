@@ -28,6 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import avatar_paths  # noqa: E402
+import platform_compat  # noqa: E402
 
 
 def _prompt(label: str, default: str = "", secret: bool = False) -> str:
@@ -57,12 +58,7 @@ def _prompt_bool(label: str, default: bool = False) -> bool:
 
 
 def _write_secure(path: Path, content: str, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    try:
-        os.chmod(path, mode)
-    except OSError:
-        pass
+    platform_compat.atomic_write_text(path, content, mode=mode)
 
 
 def render_launchagent_plist(
@@ -104,8 +100,19 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
             ok_all = False
         print(f"[{tag}] {name}: {detail}")
 
+    py_cmd = "python" if platform_compat.IS_WINDOWS else "python3"
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     check("Python >= 3.10", sys.version_info >= (3, 10), f"{py_ver} ({sys.executable})")
+
+    if platform_compat.IS_WINDOWS:
+        pythonw = platform_compat.find_pythonw(sys.executable)
+        has_pythonw = pythonw.name.lower() == "pythonw.exe" and pythonw.is_file()
+        check(
+            "Windows pythonw.exe (windowless background daemon)",
+            has_pythonw,
+            str(pythonw) if has_pythonw else f"Not found next to {sys.executable} (will fall back to python.exe)",
+            warn_only=True,
+        )
 
     cfg_exists = config_path.is_file()
     cfg_data: Dict[str, Any] = {}
@@ -116,18 +123,19 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
         except Exception as e:
             check("Config JSON", False, f"Invalid JSON at {config_path}: {e}")
     else:
-        check("Config JSON", False, f"Missing {config_path} — run `python3 scripts/setup.py`")
+        check("Config JSON", False, f"Missing {config_path} — run `{py_cmd} scripts/setup.py`")
 
     env_exists = env_path.is_file()
     env_vals = avatar_paths.load_dotenv_file(env_path) if env_exists else {}
     check(".env file", env_exists, str(env_path) if env_exists else f"Not found at {env_path}", warn_only=True)
 
     larkx_dir = avatar_paths.get_larkx_dir(env_vals.get("LARKX_DIR"))
-    larkx_venv = larkx_dir / ".venv" / "bin" / "python"
+    larkx_venv = platform_compat.find_existing_venv_python(larkx_dir)
+    has_larkx_venv = larkx_venv is not None
     check(
         "LarkAgentX checkout",
-        larkx_venv.is_file(),
-        f"{larkx_dir} (.venv found)" if larkx_venv.is_file() else f"Not found at {larkx_dir} (set LARKX_DIR)",
+        has_larkx_venv,
+        f"{larkx_dir} ({larkx_venv})" if has_larkx_venv else f"Not found at {larkx_dir} (set LARKX_DIR)",
         warn_only=True,
     )
     larkx_env_file = larkx_dir / ".env"
@@ -148,7 +156,7 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
     wh_path = Path(str(wh_raw)).expanduser()
     check("Webhook config", wh_path.is_file(), str(wh_path) if wh_path.is_file() else f"Missing {wh_path}", warn_only=True)
 
-    lark_cli = shutil.which("lark-cli")
+    lark_cli = platform_compat.find_lark_cli()
     check("Official lark-cli (optional bot/API engine)", bool(lark_cli), lark_cli or "Not in PATH (optional)", warn_only=True)
 
     ffmpeg = shutil.which("ffmpeg")
@@ -174,11 +182,12 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
     if ok_all:
         print("Doctor summary: Core setup looks healthy.")
         return 0
-    print("Doctor summary: Fix FAIL items above and re-run `python3 scripts/setup.py --doctor`.")
+    print(f"Doctor summary: Fix FAIL items above and re-run `{py_cmd} scripts/setup.py --doctor`.")
     return 1
 
 
 def main() -> int:
+    platform_compat.ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Interactive setup wizard & doctor for Feishu AI Avatar")
     parser.add_argument("--state-dir", default=str(avatar_paths.get_state_dir()), help="Target state/config directory")
     parser.add_argument("--non-interactive", action="store_true", help="Use defaults/flags without interactive prompts")
@@ -218,7 +227,7 @@ def main() -> int:
         gate_base_url = args.gate_base_url
         gate_model = args.gate_model
         gate_api_key = ""
-        install_la = args.install_launchagent and platform.system() == "Darwin"
+        install_la = args.install_launchagent and (not platform_compat.IS_WINDOWS) and platform.system() == "Darwin"
     else:
         owner_name = _prompt("1. Your Feishu display name (for group @mention matching)", default_owner)
         extra_mentions = _prompt("   Additional @mention aliases (comma-separated, optional)", "")
@@ -240,7 +249,7 @@ def main() -> int:
         gate_api_key = _prompt("   Optional Layer-2 LLM Gate API Key (leave empty to skip)", "", secret=True)
         install_la = (
             _prompt_bool("6. Generate macOS LaunchAgent plist for background daemon?", default=False)
-            if platform.system() == "Darwin"
+            if (not platform_compat.IS_WINDOWS and platform.system() == "Darwin")
             else False
         )
 
@@ -254,7 +263,7 @@ def main() -> int:
         cfg = json.loads(example_path.read_text(encoding="utf-8"))
         log_path = (
             Path.home() / "Library" / "Logs" / "feishu-ai-avatar-daemon.log"
-            if platform.system() == "Darwin"
+            if (not platform_compat.IS_WINDOWS and platform.system() == "Darwin")
             else state_dir / "daemon.log"
         )
         cfg["listener"]["owner_name"] = owner_name
@@ -304,8 +313,16 @@ def main() -> int:
         _write_secure(webhook_path, json.dumps(wh_obj, ensure_ascii=False, indent=2) + "\n", mode=0o600)
         print(f"[OK]   Wrote {webhook_path} (mode 600)")
 
-    # 4. Optional macOS LaunchAgent plist
-    if install_la:
+    # 4. Optional macOS LaunchAgent plist / Windows Task Scheduler guidance
+    if platform_compat.IS_WINDOWS:
+        if args.install_launchagent:
+            print("[SKIP] macOS LaunchAgent plist is not applicable on Windows.")
+        print(
+            "[INFO] Windows background daemon: register a windowless Task Scheduler job with:\n"
+            "       powershell -ExecutionPolicy Bypass -File deploy/register-windows-task.ps1 -Install\n"
+            "       (or: powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -RegisterTask)"
+        )
+    elif install_la:
         label = "com.feishu-ai-avatar.daemon"
         plist_dest = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
         log_dest = Path.home() / "Library" / "Logs" / "feishu-ai-avatar-daemon.log"
@@ -324,11 +341,16 @@ def main() -> int:
         print(f"[OK]   Wrote LaunchAgent plist: {plist_dest}")
         print(f"       Load it with: launchctl bootstrap gui/$(id -u) {plist_dest}")
 
+    py_cmd = "python" if platform_compat.IS_WINDOWS else "python3"
     print("\nNext steps:")
-    print("  1. Review ~/.config/feishu-ai-avatar/config.json (add project_routes / bot_identity / force_topic_chat_ids).")
+    print(f"  1. Review {config_path} (add project_routes / bot_identity / force_topic_chat_ids).")
     print("  2. Copy templates/AGENTS.template.md into your agent workspace as AGENTS.md.")
-    print("  3. Run `python3 scripts/setup.py --doctor` to verify everything is green.")
-    print("  4. Start the daemon: `python3 scripts/feishu_inbox_daemon.py` (or load the macOS LaunchAgent).")
+    print(f"  3. Run `{py_cmd} scripts/setup.py --doctor` to verify everything is green.")
+    if platform_compat.IS_WINDOWS:
+        print(f"  4. Start in foreground: `{py_cmd} scripts/feishu_inbox_daemon.py`")
+        print("     Or register windowless auto-start task: `powershell -ExecutionPolicy Bypass -File deploy/register-windows-task.ps1 -Install`")
+    else:
+        print(f"  4. Start the daemon: `{py_cmd} scripts/feishu_inbox_daemon.py` (or load the macOS LaunchAgent).")
     return 0
 
 

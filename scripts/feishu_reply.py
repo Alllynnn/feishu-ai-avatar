@@ -21,11 +21,9 @@ directly without bouncing back through the master inbox thread:
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -41,6 +39,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import avatar_paths  # noqa: E402
 import decision_gate  # noqa: E402
 import larkx_watch  # noqa: E402
+import platform_compat  # noqa: E402
 import richtext_md  # noqa: E402
 
 LARKX_WATCH_PY = SCRIPT_DIR / "larkx_watch.py"
@@ -68,7 +67,7 @@ def _load_config(path: Path) -> Dict[str, Any]:
 def _lookup_message(db_path: Path, msg_id: str) -> Optional[Dict[str, Any]]:
     if not msg_id or not db_path.is_file():
         return None
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+    con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=3.0)
     con.row_factory = sqlite3.Row
     try:
         row = con.execute(
@@ -92,7 +91,7 @@ def _lookup_message(db_path: Path, msg_id: str) -> Optional[Dict[str, Any]]:
 def _lookup_chat_meta(db_path: Path, chat_id: str) -> Tuple[int, str]:
     if not chat_id or not db_path.is_file():
         return 0, ""
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+    con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=3.0)
     con.row_factory = sqlite3.Row
     try:
         row = con.execute(
@@ -305,12 +304,9 @@ def _append_dispatch_log(log_path: Path, record: Dict[str, Any]) -> None:
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "a", encoding="utf-8") as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            try:
+            with platform_compat.file_lock(f, exclusive=True):
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
                 f.flush()
-            finally:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
     except Exception as e:
         print(f"WARN failed writing dispatch log {log_path}: {e}", file=sys.stderr)
 
@@ -346,13 +342,7 @@ def _resolve_owner_bot_dm(cfg_data: Dict[str, Any], chat_id: str) -> Optional[Di
 
 
 def _find_lark_cli() -> str:
-    found = shutil.which("lark-cli")
-    if found:
-        return found
-    for cand in ("/opt/homebrew/bin/lark-cli", "/usr/local/bin/lark-cli", str(Path.home() / ".local/bin/lark-cli")):
-        if Path(cand).is_file():
-            return cand
-    return "lark-cli"
+    return platform_compat.find_lark_cli() or "lark-cli"
 
 
 _CARD_AT_USER_ID_RE = re.compile(r'<at\s+user_id="([^"]+)">[^<]*</at>')
@@ -483,7 +473,17 @@ def _send_owner_bot_dm(
         )
         return 0
 
-    proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=40)
+    proc = subprocess.run(
+        cmd,
+        input=payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=platform_compat.utf8_env(),
+        timeout=40,
+        **platform_compat.subprocess_hidden_kwargs(),
+    )
     # Fallback to --markdown if interactive card fails (e.g. unsupported syntax or size limit)
     if proc.returncode != 0 and use_card:
         fb_md = text
@@ -502,7 +502,17 @@ def _send_owner_bot_dm(
             "--format",
             "json",
         ]
-        proc = subprocess.run(fb_cmd, input=fb_md, capture_output=True, text=True, timeout=40)
+        proc = subprocess.run(
+            fb_cmd,
+            input=fb_md,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
+            timeout=40,
+            **platform_compat.subprocess_hidden_kwargs(),
+        )
         fmt_name = "bot_markdown_fallback"
 
     raw_out = (proc.stdout or "").strip()
@@ -572,10 +582,10 @@ def _load_json_safe(path: Path) -> Dict[str, Any]:
 
 def _save_json_atomic(path: Path, data: Dict[str, Any]) -> None:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        platform_compat.atomic_write_text(
+            path,
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        )
     except Exception:
         pass
 
@@ -614,7 +624,11 @@ def _resolve_bot_group_oc_chat_id(
             [lark_cli, "im", "+chat-list", "--as", "bot", "--page-size", "100", "--format", "json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
             timeout=20,
+            **platform_compat.subprocess_hidden_kwargs(),
         )
         if proc.returncode != 0:
             return ""
@@ -646,7 +660,7 @@ def _topic_has_bot_activity(
     bot_ids = bot_info["bot_numeric_ids"]
     bot_names = bot_info["bot_names"]
     bot_mentions = bot_info["bot_mention_names"]
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+    con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=3.0)
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute(
@@ -797,7 +811,16 @@ def _query_bot_chat_messages(
     if end_iso:
         cmd.extend(["--end", end_iso])
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
+            timeout=25,
+            **platform_compat.subprocess_hidden_kwargs(),
+        )
         if proc.returncode != 0:
             return []
         data = json.loads(proc.stdout)
@@ -812,9 +835,8 @@ def _cache_om_id(cache_path: Path, numeric_id: str, om_id: str) -> None:
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = cache_path.with_suffix(".lock")
-        with open(lock_path, "w", encoding="utf-8") as lf:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-            try:
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            with platform_compat.file_lock(lf, exclusive=True):
                 data = _load_json_safe(cache_path)
                 mapping = data.get("map") if isinstance(data.get("map"), dict) else {}
                 mapping[str(numeric_id)] = str(om_id)
@@ -822,8 +844,6 @@ def _cache_om_id(cache_path: Path, numeric_id: str, om_id: str) -> None:
                     keys = list(mapping.keys())[-1500:]
                     mapping = {k: mapping[k] for k in keys}
                 _save_json_atomic(cache_path, {"map": mapping, "updated_ts": int(time.time())})
-            finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
     except Exception:
         pass
 
@@ -998,13 +1018,33 @@ def _send_group_bot_reply(
         )
         return 0
 
-    proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=40)
+    proc = subprocess.run(
+        cmd,
+        input=payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=platform_compat.utf8_env(),
+        timeout=40,
+        **platform_compat.subprocess_hidden_kwargs(),
+    )
     if proc.returncode != 0 and use_card:
         fb_md = text
         if title and title.strip() and not fb_md.lstrip().startswith("#"):
             fb_md = f"### {title.strip()}\n\n{fb_md}"
         fb_cmd = [*base_cmd, "--markdown", "-", "--format", "json"]
-        proc = subprocess.run(fb_cmd, input=fb_md, capture_output=True, text=True, timeout=40)
+        proc = subprocess.run(
+            fb_cmd,
+            input=fb_md,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
+            timeout=40,
+            **platform_compat.subprocess_hidden_kwargs(),
+        )
         fmt_name = "bot_markdown_fallback"
 
     raw_out = (proc.stdout or "").strip()
@@ -1073,6 +1113,7 @@ def _send_group_bot_reply(
 
 
 def main() -> int:
+    platform_compat.ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Unified guarded Feishu reply wrapper")
     parser.add_argument("--chat-id", required=True, help="Numeric Feishu chat_id")
     parser.add_argument("--reply-to", default=None, help="Target msg_id being replied to (auto-resolves topic/quote/@)")
@@ -1162,7 +1203,17 @@ def main() -> int:
         guard_reply_to=args.reply_to or resolved["quote"],
     )
 
-    proc = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=40)
+    proc = subprocess.run(
+        cmd,
+        input=text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=platform_compat.utf8_env(),
+        timeout=40,
+        **platform_compat.subprocess_hidden_kwargs(),
+    )
     used_fallback = False
 
     # Automatic 502 fallback when topic --root send fails on Feishu gateway
@@ -1188,7 +1239,17 @@ def main() -> int:
             no_auto_at=args.no_auto_at,
             guard_reply_to=args.reply_to or fallback_quote,
         )
-        proc = subprocess.run(fb_cmd, input=text, capture_output=True, text=True, timeout=40)
+        proc = subprocess.run(
+            fb_cmd,
+            input=text,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
+            timeout=40,
+            **platform_compat.subprocess_hidden_kwargs(),
+        )
         used_fallback = True
 
     if proc.stdout.strip():

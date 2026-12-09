@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)](https://www.python.org/)
-[![Platform: macOS / Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-lightgrey.svg)](#快速上手10-分钟跑通本地闭环)
+[![Platform: macOS | Linux | Windows](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#快速上手10-分钟跑通本地闭环)
 
 ---
 
@@ -79,6 +79,8 @@ flowchart LR
 
 ### 第 1 步：克隆仓库并运行一键初始化向导
 
+#### macOS / Linux
+
 ```bash
 git clone https://github.com/Alllynnn/feishu-ai-avatar.git
 cd feishu-ai-avatar
@@ -93,15 +95,30 @@ cd feishu-ai-avatar
 > python3 scripts/setup.py --non-interactive --owner-name "你的飞书显示名" --larkx-dir ~/LarkAgentX
 > ```
 
+#### Windows（PowerShell）
+
+```powershell
+git clone https://github.com/Alllynnn/feishu-ai-avatar.git
+cd feishu-ai-avatar
+
+# 检查 Python 3.10+、lark-cli、编译校验、运行单测并启动交互式配置向导
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RunSetup
+
+# 非交互式初始化示例：
+python scripts\setup.py --non-interactive --owner-name "你的飞书显示名" --larkx-dir "$env:USERPROFILE\LarkAgentX"
+```
+
 ### 第 2 步：配置你的协作规范与项目路由
 
-1. 编辑 `~/.config/feishu-ai-avatar/config.json`：
+1. 编辑 `~/.config/feishu-ai-avatar/config.json`（Windows 为 `%USERPROFILE%\.config\feishu-ai-avatar\config.json`）：
    - 填写 `listener.mention_names`（你的飞书显示名）
    - 填写 `project_routes`（你的本地项目 ID / 目录与路由关键词）
    - 如需机器人双身份卡片，填写 `owner_bot_dm` 与 `bot_identity`
 2. 复制 [`templates/AGENTS.template.md`](templates/AGENTS.template.md) 到你的 Agent 工作区根目录并重命名为 `AGENTS.md`，按你的团队习惯微调红绿灯权限表。
 
 ### 第 3 步：体检并启动常驻守护
+
+#### macOS / Linux
 
 ```bash
 # 1. 环境一键体检
@@ -113,6 +130,24 @@ python3 scripts/feishu_inbox_daemon.py
 # 3. macOS 常驻后台运行（使用 setup.py 生成的 LaunchAgent）
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.feishu-ai-avatar.daemon.plist
 tail -f ~/Library/Logs/feishu-ai-avatar-daemon.log
+```
+
+#### Windows（无黑窗常驻后台）
+
+```powershell
+# 1. 环境一键体检
+python scripts\setup.py --doctor
+
+# 2. 前台试运行验证（Ctrl+C 退出）
+python scripts\feishu_inbox_daemon.py
+
+# 3. 注册登录自启无黑窗常驻任务（基于 pythonw.exe，无需管理员权限，支持异常自动重启）
+powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Install
+
+# 4. 查看任务状态 / 实时日志 / 卸载
+powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Status
+Get-Content -Path "$env:USERPROFILE\.config\feishu-ai-avatar\daemon.log" -Encoding UTF8 -Wait
+powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Uninstall
 ```
 
 ### 第 4 步：跑通单元测试与回复 Dry-Run
@@ -147,12 +182,17 @@ feishu-ai-avatar/
 ├── README.md                                  # 项目总览与 10 分钟快速上手
 ├── LICENSE                                    # MIT License
 ├── .env.example                               # 环境变量模板（零真实密钥）
+├── .github/
+│   └── workflows/
+│       └── ci.yml                             # Windows / Linux / macOS 三平台自动化测试 CI
 ├── config/
 │   ├── feishu-inbox-config.example.json       # 全参数化主配置模板
 │   └── webhook.example.json                   # Webhook 唤醒配置模板
 ├── deploy/
-│   └── com.feishu-ai-avatar.daemon.plist.template  # macOS LaunchAgent 模板
+│   ├── com.feishu-ai-avatar.daemon.plist.template  # macOS LaunchAgent 模板
+│   └── register-windows-task.ps1              # Windows 任务计划程序（pythonw.exe 无黑窗常驻）脚本
 ├── scripts/
+│   ├── platform_compat.py                     # 跨平台基础模块（文件锁 / 原子写重试 / 无窗子进程 / 进程管理）
 │   ├── avatar_paths.py                        # 统一配置/路径/环境变量解析模块
 │   ├── feishu_inbox_daemon.py                 # 常驻多通道守护进程（3-Cursor / 断点补齐 / 健康自愈）
 │   ├── router_state.py                        # 并发安全路由状态 CLI（pull / bind / launch / ack）
@@ -161,7 +201,8 @@ feishu-ai-avatar/
 │   ├── larkx_watch.py                         # LarkAgentX 确定性 CLI 封装
 │   ├── richtext_md.py                         # Markdown -> 飞书原生 POST 富文本转换器
 │   ├── setup.py                               # 交互式初始化向导 & --doctor 体检工具
-│   └── install.sh                             # 一键本地安装与校验脚本
+│   ├── install.sh                             # macOS / Linux 一键本地安装与校验脚本
+│   └── install.ps1                            # Windows PowerShell 一键安装、单测与体检脚本
 ├── templates/
 │   └── AGENTS.template.md                     # 可直接抄作业的《协作规矩》与红绿灯模板
 ├── skills/
@@ -171,7 +212,7 @@ feishu-ai-avatar/
 │   ├── traffic-light-permissions.md           # 红绿灯权限体系与不可信输入安全红线
 │   ├── sharing-guide.md                       # 脱敏版分享会实战案例与 3 步起步法
 │   └── troubleshooting.md                     # 常见故障与排障速查
-└── tests/                                     # 38 项核心自动化单元测试（含回填/门控/防抢话/表情审批）
+└── tests/                                     # 核心自动化单元测试（含回填/门控/防抢话/表情审批/跨平台兼容）
 ```
 
 ---

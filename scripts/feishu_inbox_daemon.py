@@ -22,18 +22,19 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import fcntl
+import contextlib
 import hashlib
 import hmac
 import json
 import os
 import re
-import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -47,6 +48,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import avatar_paths  # noqa: E402
 import decision_gate  # noqa: E402
 import larkx_watch  # noqa: E402
+import platform_compat  # noqa: E402
 import router_state  # noqa: E402
 
 DEFAULT_STATE_DIR = avatar_paths.get_state_dir()
@@ -57,7 +59,11 @@ DEFAULT_QUEUE_FILE = DEFAULT_STATE_DIR / "inbox-queue.jsonl"
 DEFAULT_PROCESSED_CURSOR = DEFAULT_STATE_DIR / "processed_cursor.json"
 DEFAULT_PUSH_STATE_FILE = DEFAULT_STATE_DIR / "lane-push-state.json"
 DEFAULT_BACKFILL_STATE_FILE = DEFAULT_STATE_DIR / "backfill-state.json"
-DEFAULT_LEGACY_CURSOR = Path("/tmp/larkx-inbox-cursor.json")
+DEFAULT_LEGACY_CURSOR = (
+    Path(tempfile.gettempdir()) / "larkx-inbox-cursor.json"
+    if platform_compat.IS_WINDOWS
+    else Path("/tmp/larkx-inbox-cursor.json")
+)
 DEFAULT_LOCK_FILE = DEFAULT_STATE_DIR / "daemon.lock"
 DEFAULT_GATE_CONFIG = avatar_paths.get_config_path()
 FEISHU_REPLY_PY = SCRIPT_DIR / "feishu_reply.py"
@@ -95,7 +101,8 @@ def _handle_signal(signum: int, _frame: Any) -> None:
 
 def _log(msg: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] {msg}", flush=True)
+    if sys.stdout is not None:
+        print(f"[{ts}] {msg}", flush=True)
 
 
 def _load_json(path: Path) -> Optional[Dict[str, Any]]:
@@ -110,14 +117,13 @@ def _load_json(path: Path) -> Optional[Dict[str, Any]]:
 
 
 def _save_json_atomic(path: Path, data: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    platform_compat.atomic_write_text(
+        path,
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+    )
 
 
 def _save_cursor(path: Path, last_id: int, mirror_path: Optional[Path] = None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = (
         json.dumps(
             {
@@ -130,14 +136,10 @@ def _save_cursor(path: Path, last_id: int, mirror_path: Optional[Path] = None) -
         )
         + "\n"
     )
-    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
-    tmp.write_text(payload, encoding="utf-8")
-    os.replace(tmp, path)
+    platform_compat.atomic_write_text(path, payload)
     if mirror_path is not None:
         try:
-            mtmp = mirror_path.with_suffix(f"{mirror_path.suffix}.{os.getpid()}.tmp")
-            mtmp.write_text(payload, encoding="utf-8")
-            os.replace(mtmp, mirror_path)
+            platform_compat.atomic_write_text(mirror_path, payload)
         except Exception:
             pass
 
@@ -204,7 +206,7 @@ def _init_reaction_cursor(cursor_path: Path, db_path: Path) -> int:
             return int(val)
     last_id = 0
     if db_path.is_file():
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=5.0)
         try:
             tbl = con.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='message_reactions'"
@@ -262,11 +264,9 @@ def _append_queue(queue_path: Path, payload: Dict[str, Any]) -> None:
         with open(queue_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(payload, ensure_ascii=False) + "\n")
         # Keep queue bounded (trim to last 200 entries if > 500 lines)
-        lines = queue_path.read_text(encoding="utf-8").splitlines()
+        lines = queue_path.read_text(encoding="utf-8", errors="replace").splitlines()
         if len(lines) > 500:
-            tmp = queue_path.with_suffix(f"{queue_path.suffix}.{os.getpid()}.tmp")
-            tmp.write_text("\n".join(lines[-200:]) + "\n", encoding="utf-8")
-            os.replace(tmp, queue_path)
+            platform_compat.atomic_write_text(queue_path, "\n".join(lines[-200:]) + "\n")
     except Exception as e:
         _log(f"WARN failed appending queue {queue_path}: {e}")
 
@@ -371,6 +371,7 @@ def _ensure_receive_only_listener(
     cfg: Optional[larkx_watch.EnvConfig] = None,
     gate_cfg: Optional[Dict[str, Any]] = None,
     health_state: Optional[Dict[str, Any]] = None,
+    queue_file: Optional[Path] = None,
 ) -> Tuple[float, bool]:
     """Ensure receive-only listener is running AND healthy; auto-recover if down or wedged.
 
@@ -378,7 +379,8 @@ def _ensure_receive_only_listener(
     """
     now = time.time()
     hs = health_state if isinstance(health_state, dict) else {}
-    procs = larkx_watch.find_listener_procs()
+    pid_path = cfg.pid_path if cfg is not None else None
+    procs = larkx_watch.find_listener_procs(pid_path=pid_path)
     pids = tuple(sorted(int(p["pid"]) for p in procs if p.get("pid")))
     if pids != hs.get("last_pids"):
         hs["last_pids"] = pids
@@ -419,7 +421,11 @@ def _ensure_receive_only_listener(
                 [sys.executable, str(SCRIPT_DIR / "larkx_watch.py"), "stop-listener", "--force"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=platform_compat.utf8_env(),
                 timeout=15,
+                **platform_compat.subprocess_hidden_kwargs(),
             )
             _log(f"stop-listener rc={stop_proc.returncode} out={(stop_proc.stdout or stop_proc.stderr or '').strip()[:300]}")
         except Exception as e:
@@ -433,13 +439,17 @@ def _ensure_receive_only_listener(
             [sys.executable, str(SCRIPT_DIR / "larkx_watch.py"), "ensure-listener"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
             timeout=35,
+            **platform_compat.subprocess_hidden_kwargs(),
         )
         out = (proc.stdout or proc.stderr or "").strip()
         _log(f"ensure-listener rc={proc.returncode} out={out[:400]}")
         if proc.returncode == 0:
             restarted = True
-            new_procs = larkx_watch.find_listener_procs()
+            new_procs = larkx_watch.find_listener_procs(pid_path=pid_path)
             hs["last_pids"] = tuple(sorted(int(p["pid"]) for p in new_procs if p.get("pid")))
             hs["seen_since_ts"] = time.time()
         elif "AUTH_EXPIRED" in out:
@@ -478,7 +488,7 @@ def _ensure_receive_only_listener(
                         }
                     ],
                 }
-                _append_queue(DEFAULT_QUEUE_FILE, payload)
+                _append_queue(queue_file or DEFAULT_QUEUE_FILE, payload)
                 webhook_cfg = _load_json(webhook_cfg_path)
                 if webhook_cfg:
                     ok, status, resp_text = _post_webhook(webhook_cfg, payload)
@@ -793,7 +803,7 @@ def _query_outgoing_ai_summons(
     bindings_file: Optional[Path] = None,
 ) -> Tuple[List[Tuple[sqlite3.Row, str, str]], int]:
     """Scan new outgoing messages for owner bot/AI summons, bot DM commands, or follow-ups in AI/bot-active topics."""
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=5.0)
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute(
@@ -895,7 +905,7 @@ def _query_outgoing_ai_summons(
 def _fetch_row_thread_meta(db_path: Path, row_id: int) -> Dict[str, Any]:
     if row_id <= 0 or not db_path.is_file():
         return {}
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+    con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=3.0)
     con.row_factory = sqlite3.Row
     try:
         r = con.execute(
@@ -1010,7 +1020,7 @@ def _query_new_reactions(db_path: Path, after_id: int) -> Tuple[List[Dict[str, A
     """Scan newly stored message_reactions rows enriched with target message metadata."""
     if not db_path.is_file():
         return [], after_id
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=5.0)
     con.row_factory = sqlite3.Row
     try:
         tbl = con.execute(
@@ -1210,16 +1220,20 @@ def _evaluate_inbound_rows_batch(
 
 
 def _build_lanes(
-    gate_cfg: Dict[str, Any], default_webhook_path: Path
+    gate_cfg: Dict[str, Any],
+    default_webhook_path: Path,
+    *,
+    state_dir: Optional[Path] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str], List[str]]:
     """Build lane definitions, chat_id -> direct lane index, and active auto-shard pool names."""
+    base_state = state_dir if state_dir is not None else DEFAULT_STATE_DIR
     lanes: Dict[str, Dict[str, Any]] = {
         "main_inbox": {
             "name": "main_inbox",
             "webhook_kind": "feishu_inbox_events",
             "webhook_config_file": default_webhook_path,
-            "queue_file": DEFAULT_QUEUE_FILE,
-            "processed_cursor_file": DEFAULT_PROCESSED_CURSOR,
+            "queue_file": base_state / "inbox-queue.jsonl",
+            "processed_cursor_file": base_state / "processed_cursor.json",
             "topic_sessions_file": None,
             "fallback_cooldown_secs": 120.0,
             "instant_ack": {"enabled": False},
@@ -1237,8 +1251,8 @@ def _build_lanes(
             if not name or name == "main_inbox":
                 continue
             wh_path = Path(str(r.get("webhook_config_file") or "")).expanduser()
-            q_path = Path(str(r.get("queue_file") or (DEFAULT_STATE_DIR / f"{name}-queue.jsonl"))).expanduser()
-            pc_path = Path(str(r.get("processed_cursor_file") or (DEFAULT_STATE_DIR / f"{name}-processed.json"))).expanduser()
+            q_path = Path(str(r.get("queue_file") or (base_state / f"{name}-queue.jsonl"))).expanduser()
+            pc_path = Path(str(r.get("processed_cursor_file") or (base_state / f"{name}-processed.json"))).expanduser()
             ts_raw = str(r.get("topic_sessions_file") or "").strip()
             ts_path = Path(ts_raw).expanduser() if ts_raw else None
             if not wh_path.is_file():
@@ -1270,15 +1284,15 @@ def _build_lanes(
             wh_path = Path(str(sh.get("webhook_config_file") or "")).expanduser()
             if not name or not wh_path.is_file():
                 continue
-            q_path = Path(str(sh.get("queue_file") or (DEFAULT_STATE_DIR / f"{name}-queue.jsonl"))).expanduser()
-            pc_path = Path(str(sh.get("processed_cursor_file") or (DEFAULT_STATE_DIR / f"{name}-processed.json"))).expanduser()
+            q_path = Path(str(sh.get("queue_file") or (base_state / f"{name}-queue.jsonl"))).expanduser()
+            pc_path = Path(str(sh.get("processed_cursor_file") or (base_state / f"{name}-processed.json"))).expanduser()
             lanes[name] = {
                 "name": name,
                 "webhook_kind": str(sh.get("webhook_kind") or f"feishu_{name.replace('-', '_')}"),
                 "webhook_config_file": wh_path,
                 "queue_file": q_path,
                 "processed_cursor_file": pc_path,
-                "topic_sessions_file": DEFAULT_STATE_DIR / "auto-bindings.json",
+                "topic_sessions_file": base_state / "auto-bindings.json",
                 "fallback_cooldown_secs": float(sh.get("fallback_cooldown_secs") or pool_cooldown),
                 "instant_ack": pool_ack,
             }
@@ -1363,7 +1377,11 @@ def _maybe_dispatch_instant_ack(lane: Dict[str, Any], ev: Dict[str, Any]) -> boo
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=platform_compat.utf8_env(),
                 timeout=30,
+                **platform_compat.subprocess_hidden_kwargs(),
             )
             elapsed = time.time() - t0
             if proc.returncode == 0:
@@ -1490,11 +1508,48 @@ def _flush_lane_wakeups(
         _save_json_atomic(push_state_path, push_state)
 
 
+def _resolve_daemon_paths(args: argparse.Namespace) -> Dict[str, Path]:
+    """Resolve all daemon state, lock, config, cursor, queue, and log paths honoring `--state-dir`."""
+    explicit_state = getattr(args, "state_dir", None)
+    state_dir = Path(explicit_state).expanduser().resolve() if explicit_state else DEFAULT_STATE_DIR
+    webhook_cfg = (
+        Path(args.webhook_config).expanduser().resolve()
+        if getattr(args, "webhook_config", None)
+        else (state_dir / "webhook.json")
+    )
+    cursor_file = (
+        Path(args.cursor_file).expanduser().resolve()
+        if getattr(args, "cursor_file", None)
+        else (state_dir / "cursor.json")
+    )
+    if getattr(args, "gate_config", None):
+        gate_cfg = Path(args.gate_config).expanduser().resolve()
+    elif explicit_state:
+        gate_cfg = state_dir / "config.json"
+    else:
+        gate_cfg = DEFAULT_GATE_CONFIG
+    return {
+        "state_dir": state_dir,
+        "lock_file": state_dir / "daemon.lock",
+        "webhook_config": webhook_cfg,
+        "cursor_file": cursor_file,
+        "gate_config": gate_cfg,
+        "queue_file": state_dir / "inbox-queue.jsonl",
+        "processed_cursor": state_dir / "processed_cursor.json",
+        "push_state_file": state_dir / "lane-push-state.json",
+        "reaction_cursor_file": state_dir / "reaction-cursor.json",
+        "backfill_state_file": state_dir / "backfill-state.json",
+        "default_log_file": state_dir / "daemon.log",
+    }
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Persistent Multi-Lane Feishu inbox LaunchAgent daemon")
-    parser.add_argument("--webhook-config", default=str(DEFAULT_WEBHOOK_CONFIG))
-    parser.add_argument("--cursor-file", default=str(DEFAULT_CURSOR_FILE))
-    parser.add_argument("--gate-config", default=str(DEFAULT_GATE_CONFIG))
+    platform_compat.ensure_utf8_stdio()
+    parser = argparse.ArgumentParser(description="Persistent Multi-Lane Feishu inbox daemon")
+    parser.add_argument("--state-dir", default=None, help="Override state directory for lock/cursor/queue/logs")
+    parser.add_argument("--webhook-config", default=None)
+    parser.add_argument("--cursor-file", default=None)
+    parser.add_argument("--gate-config", default=None)
     parser.add_argument("--gate-env", default=None)
     parser.add_argument("--mention-name", action="append", default=[])
     parser.add_argument("--interval", type=float, default=2.0)
@@ -1502,25 +1557,76 @@ def main() -> int:
     parser.add_argument("--max-batch-wait-secs", type=float, default=12.0)
     parser.add_argument("--listener-check-interval", type=float, default=30.0)
     parser.add_argument("--max-chars", type=int, default=4000)
+    parser.add_argument("--log-file", default=None, help="Optional UTF-8 log file (auto-used under pythonw.exe)")
     args = parser.parse_args()
 
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
-
-    state_dir = DEFAULT_STATE_DIR
+    paths = _resolve_daemon_paths(args)
+    state_dir = paths["state_dir"]
     state_dir.mkdir(parents=True, exist_ok=True)
-    lock_fh = open(DEFAULT_LOCK_FILE, "w", encoding="utf-8")
-    try:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        _log("Another feishu_inbox_daemon instance is already running; exiting.")
-        return 0
-    lock_fh.write(f"{os.getpid()}\n")
-    lock_fh.flush()
+    if args.state_dir:
+        os.environ["FEISHU_AVATAR_STATE_DIR"] = str(state_dir)
 
-    webhook_cfg_path = Path(args.webhook_config).expanduser().resolve()
-    cursor_path = Path(args.cursor_file).expanduser().resolve()
-    gate_cfg_path = Path(args.gate_config).expanduser().resolve()
+    platform_compat.register_shutdown_signals(_handle_signal)
+
+    with contextlib.ExitStack() as stack:
+        # When invoked via --log-file or windowless pythonw.exe (where sys.stdout is None),
+        # redirect stdout/stderr to a durable UTF-8 log file so zero logs or tracebacks are lost.
+        log_file_arg = args.log_file
+        if not log_file_arg and (sys.stdout is None or sys.stderr is None):
+            gate_cfg_boot = _load_json(paths["gate_config"]) or {}
+            cfg_log = ((gate_cfg_boot.get("listener") or {}).get("log_file")) if isinstance(gate_cfg_boot, dict) else None
+            log_file_arg = str(cfg_log) if cfg_log else str(paths["default_log_file"])
+        if log_file_arg:
+            log_dest = Path(log_file_arg).expanduser()
+            log_dest.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = stack.enter_context(open(log_dest, "a", encoding="utf-8", buffering=1))
+            orig_out, orig_err = sys.stdout, sys.stderr
+            sys.stdout = log_fh
+            sys.stderr = log_fh
+
+            def _restore_stdio() -> None:
+                sys.stdout = orig_out
+                sys.stderr = orig_err
+
+            stack.callback(_restore_stdio)
+
+        try:
+            lock_fh = stack.enter_context(open(paths["lock_file"], "a+", encoding="utf-8"))
+            try:
+                stack.enter_context(platform_compat.file_lock(lock_fh, exclusive=True, non_blocking=True))
+            except BlockingIOError:
+                _log("Another feishu_inbox_daemon instance is already running; exiting.")
+                return 0
+            try:
+                lock_fh.seek(0)
+                lock_fh.truncate()
+                lock_fh.write(f"{os.getpid()}\n")
+                lock_fh.flush()
+            except OSError:
+                pass
+            return _run_daemon_loop(args, paths=paths)
+        except Exception:
+            _log("FATAL unhandled exception in feishu_inbox_daemon:")
+            traceback.print_exc()
+            for stream in (sys.stderr, sys.stdout):
+                if stream is not None:
+                    try:
+                        stream.flush()
+                    except Exception:
+                        pass
+            return 1
+
+
+def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] = None) -> int:
+    eff_paths = paths if paths is not None else _resolve_daemon_paths(args)
+    state_dir = eff_paths["state_dir"]
+    webhook_cfg_path = eff_paths["webhook_config"]
+    cursor_path = eff_paths["cursor_file"]
+    gate_cfg_path = eff_paths["gate_config"]
+    push_state_path = eff_paths["push_state_file"]
+    reaction_cursor_path = eff_paths["reaction_cursor_file"]
+    backfill_state_path = eff_paths["backfill_state_file"]
+    queue_file = eff_paths["queue_file"]
     gate_env_path = Path(args.gate_env).expanduser().resolve() if args.gate_env else None
     mention_names = larkx_watch._parse_csv_arg(args.mention_name) or list(DEFAULT_MENTION_NAMES)
 
@@ -1528,7 +1634,7 @@ def main() -> int:
     my_uid = cfg.my_user_id()
 
     _log(
-        f"Starting feishu_inbox_daemon v2 (multi-lane) pid={os.getpid()} db={cfg.db_path} "
+        f"Starting feishu_inbox_daemon v2 (multi-lane) pid={os.getpid()} state_dir={state_dir} db={cfg.db_path} "
         f"cursor={cursor_path} gate_cfg={gate_cfg_path} mentions={mention_names}"
     )
 
@@ -1541,6 +1647,7 @@ def main() -> int:
         cfg=cfg,
         gate_cfg=gate_cfg_init,
         health_state=listener_health_state,
+        queue_file=queue_file,
     )
     last_listener_check = time.time()
 
@@ -1552,21 +1659,23 @@ def main() -> int:
 
     last_id = _init_cursor(cursor_path, DEFAULT_LEGACY_CURSOR, cfg.db_path)
     scan_cursor = last_id
-    last_reaction_id = _init_reaction_cursor(DEFAULT_REACTION_CURSOR_FILE, cfg.db_path)
+    last_reaction_id = _init_reaction_cursor(reaction_cursor_path, cfg.db_path)
     reaction_scan_cursor = last_reaction_id
 
-    push_state: Dict[str, Dict[str, Any]] = _load_json(DEFAULT_PUSH_STATE_FILE) or {}
+    push_state: Dict[str, Dict[str, Any]] = _load_json(push_state_path) or {}
     # Per-lane short debounce buffers: lane_name -> {"events": [...], "first_ts": float, "last_ts": float}
     pending_by_lane: Dict[str, Dict[str, Any]] = {}
 
     debounce_secs = max(0.0, float(args.debounce_secs))
     max_batch_wait_secs = max(debounce_secs, float(args.max_batch_wait_secs))
-    backfill_runner = IncrementalBackfillRunner(state_file=DEFAULT_BACKFILL_STATE_FILE, log_fn=_log)
+    backfill_runner = IncrementalBackfillRunner(state_file=backfill_state_path, log_fn=_log)
     backfill_runner.schedule_soon(delay_secs=15.0)
     reaction_backfill_runner = ReactionBackfillRunner(log_fn=_log)
     reaction_backfill_runner.schedule_soon(delay_secs=25.0)
 
-    lanes_init, chat_to_lane_init, shard_names_init = _build_lanes(gate_cfg_init, webhook_cfg_path)
+    lanes_init, chat_to_lane_init, shard_names_init = _build_lanes(
+        gate_cfg_init, webhook_cfg_path, state_dir=state_dir
+    )
     bf_init = backfill_runner._effective_cfg(gate_cfg_init)
     rw_init = decision_gate.get_reaction_watch_config(gate_cfg_init)
     _log(
@@ -1587,6 +1696,7 @@ def main() -> int:
                 cfg=cfg,
                 gate_cfg=gate_cfg_live,
                 health_state=listener_health_state,
+                queue_file=queue_file,
             )
             last_listener_check = now
             if listener_restarted:
@@ -1596,7 +1706,9 @@ def main() -> int:
         backfill_runner.maybe_trigger(now, cfg, gate_cfg_live)
         reaction_backfill_runner.maybe_trigger(now, cfg, gate_cfg_live)
 
-        lanes, chat_to_lane, shard_names = _build_lanes(gate_cfg_live, webhook_cfg_path)
+        lanes, chat_to_lane, shard_names = _build_lanes(
+            gate_cfg_live, webhook_cfg_path, state_dir=state_dir
+        )
 
         bot_info = decision_gate.get_bot_identity(gate_cfg_live)
         ai_sent_ids_now = larkx_watch._load_ai_sent_ids()
@@ -1870,7 +1982,7 @@ def main() -> int:
             flushed_any_lane = True
 
         if flushed_any_lane:
-            _save_json_atomic(DEFAULT_PUSH_STATE_FILE, push_state)
+            _save_json_atomic(push_state_path, push_state)
 
         # Advance global messages.db scan cursors whenever no events are still sitting in RAM buffers
         if not pending_by_lane:
@@ -1879,10 +1991,10 @@ def main() -> int:
                 _save_cursor(cursor_path, last_id, mirror_path=DEFAULT_LEGACY_CURSOR)
             if reaction_scan_cursor > last_reaction_id:
                 last_reaction_id = reaction_scan_cursor
-                _save_reaction_cursor(DEFAULT_REACTION_CURSOR_FILE, last_reaction_id)
+                _save_reaction_cursor(reaction_cursor_path, last_reaction_id)
 
         # Run 3-cursor wakeup scheduler across all lanes on EVERY tick (zero lost wakeups!)
-        _flush_lane_wakeups(lanes, push_state, DEFAULT_PUSH_STATE_FILE, time.time())
+        _flush_lane_wakeups(lanes, push_state, push_state_path, time.time())
 
         sleep_secs = min(1.0, max(0.5, float(args.interval))) if pending_by_lane else max(0.5, float(args.interval))
         time.sleep(sleep_secs)

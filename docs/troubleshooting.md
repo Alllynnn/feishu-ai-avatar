@@ -101,3 +101,49 @@ launchctl kickstart -k gui/$(id -u)/com.feishu-ai-avatar.daemon
 # 停止并卸载
 launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.feishu-ai-avatar.daemon.plist
 ```
+
+---
+
+## 8. Windows 常见问题排查
+
+### 8.1 终端中文乱码或 `UnicodeEncodeError`（GBK / CP936）
+
+- 所有核心脚本已内置 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8` 与 `utf-8` 显式编码，但在交互式 PowerShell 窗口中手动排查时建议先执行：
+  ```powershell
+  chcp 65001
+  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+  $env:PYTHONUTF8 = "1"
+  $env:PYTHONIOENCODING = "utf-8"
+  ```
+
+### 8.2 Windows 任务计划程序（`FeishuAIAvatarDaemon`）状态查看与重启
+
+```powershell
+# 查看当前任务状态、上次运行时间与返回码
+powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Status
+
+# 立即手动重启任务
+Stop-ScheduledTask -TaskName FeishuAIAvatarDaemon -ErrorAction SilentlyContinue
+Start-ScheduledTask -TaskName FeishuAIAvatarDaemon
+
+# 卸载任务
+powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Uninstall
+```
+
+### 8.3 `pythonw.exe` 无黑窗运行时如何查看日志
+
+- 通过 `deploy\register-windows-task.ps1 -Install` 注册的任务使用 `pythonw.exe` 运行（不会弹出黑色控制台窗口），守护进程会自动将全部标准输出与异常堆栈写入 UTF-8 日志文件：
+  ```powershell
+  Get-Content -Path "$env:USERPROFILE\.config\feishu-ai-avatar\daemon.log" -Encoding UTF8 -Wait -Tail 50
+  ```
+- 如需查看底层 `LarkAgentX` WebSocket 监听日志：
+  ```powershell
+  Get-Content -Path "$env:USERPROFILE\LarkAgentX\data\listen.log" -Encoding UTF8 -Wait -Tail 50
+  ```
+
+### 8.4 杀毒软件 / Windows Defender 拦截或文件替换偶发 `PermissionError`
+
+- 状态文件落盘（`cursor.json`、`lane-push-state.json`、`auto-bindings.json`）已内置退避重试（`platform_compat.atomic_replace`），可自动消化杀毒实时扫描导致的瞬时占用。
+- 若企业杀毒软件持续拦截 `pythonw.exe` 或 `LarkAgentX\.venv\Scripts\python.exe`：
+  1. 将仓库目录与 `%USERPROFILE%\.config\feishu-ai-avatar\` 加入本地排除目录（需遵循公司 IT 安全策略）；
+  2. 先在前台终端运行 `python scripts\setup.py --doctor` 与 `python scripts\feishu_inbox_daemon.py` 确认报错详情。

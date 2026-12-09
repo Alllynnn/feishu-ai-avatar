@@ -1,0 +1,38 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        python-version: ["3.10", "3.12"]
+
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Syntax check (py_compile)
+        run: |
+          python -c "import pathlib, py_compile, sys; files = sorted([*pathlib.Path('scripts').glob('*.py'), *pathlib.Path('tests').glob('*.py')]); [py_compile.compile(str(f), doraise=True) for f in files]; print(f'Compiled {len(files)} Python files cleanly.')"
+
+      - name: Run full unit test suite
+        run: python -m unittest discover -s tests -v
