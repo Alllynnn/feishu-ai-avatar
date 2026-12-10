@@ -85,7 +85,28 @@ DEFAULT_SYSTEM_NAMES = {
     "飞书日历",
     "审批",
     "考勤打卡",
+    "Pin了",
+    "飞书安全",
+    "任务助手",
+    "日程助手",
+    "消息通知",
+    "服务台通知",
+    "系统通知",
 }
+
+
+def _collect_system_ignore_names(gate_cfg: Optional[Dict[str, Any]]) -> Set[str]:
+    """Combine default system notification senders with user-configured ignore lists."""
+    names = set(DEFAULT_SYSTEM_NAMES)
+    if isinstance(gate_cfg, dict):
+        for key in ("system_ignore_names", "ignored_senders", "system_bot_names"):
+            raw = gate_cfg.get(key)
+            if isinstance(raw, (list, tuple, set)):
+                for item in raw:
+                    s = str(item or "").strip()
+                    if s:
+                        names.add(s)
+    return names
 
 EMOJI_ONLY_RE = re.compile(r"^(\s*\[表情\]\s*)+$")
 _POST_TAG_RE = re.compile(r"\[(?:富文本|图片|视频|文件|语音|表情)\]")
@@ -1529,7 +1550,7 @@ def evaluate_row(
 
     # Layer 1A: Deterministic system bot / ignored chats
     sys_ids = {str(x) for x in (gate_cfg.get("system_ignore_chat_ids") or [])}
-    sys_names = DEFAULT_SYSTEM_NAMES | {str(x) for x in (gate_cfg.get("system_ignore_names") or [])}
+    sys_names = _collect_system_ignore_names(gate_cfg)
     if chat_id in sys_ids or chat_name in sys_names or sender_name in sys_names:
         dec = {
             "action": "IGNORE",
@@ -2009,7 +2030,7 @@ def evaluate_reaction_row(
 
     # Ignore system notification chats
     sys_ids = {str(x) for x in (gate_cfg.get("system_ignore_chat_ids") or []) if str(x).strip()}
-    sys_names = set(DEFAULT_SYSTEM_NAMES) | {str(x) for x in (gate_cfg.get("system_ignore_names") or []) if str(x).strip()}
+    sys_names = _collect_system_ignore_names(gate_cfg)
     if (chat_id and chat_id in sys_ids) or (chat_name and chat_name in sys_names):
         return _finish({"action": "IGNORE", "layer": "reaction_rule", "category": "reaction_system_chat", "route_hint": "", "reason": f"系统通知会话({chat_name or chat_id})"})
 

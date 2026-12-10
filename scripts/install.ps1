@@ -41,6 +41,21 @@ Write-Host "  Feishu AI Avatar — Windows Installer & Bootstrap"
 Write-Host "  Repo: $RepoDir"
 Write-Host "============================================================"
 
+function Test-IsAdministrator {
+    try {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+if (Test-IsAdministrator) {
+    Write-Host "[WARN] Detected elevated Administrator PowerShell! Please run Feishu AI Avatar in a standard (non-admin) PowerShell window."
+    Write-Host "[WARN] Running as Administrator can leave elevated LarkAgentX / daemon processes whose CommandLine cannot be inspected or stopped by standard-user CIM queries."
+}
+
 function Invoke-NativeCommand {
     param(
         [string]$Executable,

@@ -242,20 +242,82 @@ def _owner_command_chat_ids(cfg: Optional[Dict[str, Any]] = None) -> Set[str]:
     return out
 
 
+def _extract_event_epoch(ev: Dict[str, Any]) -> float:
+    """Extract unix epoch seconds (float, preserving ms precision) from an event dict."""
+    event_kind = str(ev.get("event_kind") or "message").strip().lower()
+    if event_kind == "reaction":
+        react_meta = ev.get("reaction") if isinstance(ev.get("reaction"), dict) else {}
+        ts = larkx_watch._norm_epoch_secs(react_meta.get("action_time"))
+        if ts > 0.0:
+            return ts
+    raw_ct = ev.get("create_time")
+    if raw_ct is not None:
+        ts = larkx_watch._norm_epoch_secs(raw_ct)
+        if ts > 0.0:
+            return ts
+    react_meta = ev.get("reaction") if isinstance(ev.get("reaction"), dict) else {}
+    raw_act = react_meta.get("action_time")
+    if raw_act is not None:
+        ts = larkx_watch._norm_epoch_secs(raw_act)
+        if ts > 0.0:
+            return ts
+    time_str = str(ev.get("time") or "").strip()
+    if time_str:
+        try:
+            return float(datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S").timestamp())
+        except Exception:
+            pass
+    return 0.0
+
+
+def _is_owner_msg_after_event(
+    owner_msg: Dict[str, Any],
+    *,
+    ev_ts: float,
+    ev_msg_id: str = "",
+    ev_db_id: int = 0,
+) -> bool:
+    """Compare owner_msg against a trigger event using exact float timestamps before tie-breakers."""
+    m_mid = str(owner_msg.get("msg_id") or "").strip()
+    if ev_msg_id and m_mid and m_mid == ev_msg_id:
+        return False
+    m_ts = larkx_watch._norm_epoch_secs(owner_msg.get("create_time"))
+    m_id = int(owner_msg.get("id") or 0)
+    if ev_ts > 0.0 and m_ts > 0.0:
+        if m_ts > ev_ts:
+            return True
+        if m_ts < ev_ts:
+            return False
+        if ev_msg_id and m_mid.isdigit() and ev_msg_id.isdigit():
+            return int(m_mid) > int(ev_msg_id)
+        if ev_db_id > 0:
+            return m_id > ev_db_id
+        return True
+    if ev_msg_id and m_mid.isdigit() and ev_msg_id.isdigit():
+        return int(m_mid) > int(ev_msg_id)
+    if ev_db_id > 0:
+        return m_id > ev_db_id
+    return False
+
+
 def check_event_live_chat_guard(
     env_cfg: larkx_watch.EnvConfig,
     ev: Dict[str, Any],
     live_guard_secs: int = 180,
     owner_command_chat_ids: Optional[Set[str]] = None,
+    only_block_after_message: bool = True,
 ) -> Dict[str, Any]:
     """Pre-emptive live_chat_guard check for an inbound event before queueing or launching a thread.
 
     Rules:
     - Never blocks `owner_ai_summon`, outgoing messages, system alerts, or owner bot-DM chats.
-    - Blocks regular inbound messages if owner manually replied after this message OR within
-      `live_guard_secs` in the same P2P chat / group topic / quoted message.
+    - When `only_block_after_message=True` (default), blocks regular inbound messages ONLY if the
+      owner manually replied strictly AFTER this message (preserving millisecond float precision so
+      out-of-order SQLite row IDs never invert ordering).
+    - Falls back to the `live_guard_secs` recency window only when `only_block_after_message=False`
+      or when no target message reference is available.
     - For explicit `inbound_ai_summon` (colleague explicitly typed 'ai ...'), only blocks if
-      owner already stepped in and replied *after* this message (`owner_msg.id > ev.id`).
+      owner already stepped in and replied *after* this message.
     """
     direction = str(ev.get("direction") or "").lower()
     event_kind = str(ev.get("event_kind") or "message").strip().lower()
@@ -278,6 +340,8 @@ def check_event_live_chat_guard(
     is_group = chat_type in ("GROUP", "TOPIC", "TOPIC_GROUP")
     in_topic = bool(is_group and ((root_id and root_id != msg_id) or str(ev.get("scope") or "").lower() == "topic" or int(ev.get("position") or 0) == -3))
     eff_root = root_id or (msg_id if is_group else None)
+    ev_id = int(ev.get("id") or 0)
+    ev_ts = _extract_event_epoch(ev)
 
     try:
         guard = larkx_watch._check_owner_live_chat_guard(
@@ -288,6 +352,9 @@ def check_event_live_chat_guard(
             reply_in_thread=in_topic,
             live_guard_secs=live_guard_secs,
             reply_to_msg_id=msg_id or None,
+            only_block_after_message=only_block_after_message,
+            after_ts=ev_ts if ev_ts > 0.0 else None,
+            after_db_id=ev_id if (event_kind != "reaction" and ev_id > 0) else None,
         )
     except Exception:
         return {"blocked": False}
@@ -296,23 +363,18 @@ def check_event_live_chat_guard(
         return {"blocked": False}
 
     owner_msgs = guard.get("owner_messages") or []
-    ev_id = int(ev.get("id") or 0)
     if event_kind == "reaction":
         # For colleague reactions on our recent message (e.g. owner sent at 21:11, colleague clicked DONE at 21:12),
         # only block if owner manually sent a *subsequent* message AFTER the reaction happened.
         react_meta = ev.get("reaction") if isinstance(ev.get("reaction"), dict) else {}
-        act_ts = int(react_meta.get("action_time") or 0)
-        if act_ts > 10_000_000_000:
-            act_ts //= 1000
+        act_ts = larkx_watch._norm_epoch_secs(react_meta.get("action_time"))
         target_row_id = int(ev.get("target_msg_row_id") or 0)
         after_msgs = []
         for m in owner_msgs:
-            m_ts = int(m.get("create_time") or 0)
-            if m_ts > 10_000_000_000:
-                m_ts //= 1000
+            m_ts = larkx_watch._norm_epoch_secs(m.get("create_time"))
             m_id = int(m.get("id") or 0)
-            if act_ts > 0 and m_ts > 0:
-                if m_ts > act_ts:
+            if act_ts > 0.0 and m_ts > 0.0:
+                if m_ts > act_ts or (m_ts == act_ts and (target_row_id <= 0 or m_id != target_row_id)):
                     after_msgs.append(m)
             elif target_row_id > 0 and m_id > target_row_id:
                 after_msgs.append(m)
@@ -320,7 +382,11 @@ def check_event_live_chat_guard(
             return {"blocked": False, "bypassed_for": "reaction_owner_prior_only"}
         owner_msgs = after_msgs
     elif category in ("inbound_ai_summon", "inbound_bot_summon"):
-        after_msgs = [m for m in owner_msgs if int(m.get("id") or 0) > ev_id]
+        after_msgs = [
+            m
+            for m in owner_msgs
+            if _is_owner_msg_after_event(m, ev_ts=ev_ts, ev_msg_id=msg_id, ev_db_id=ev_id)
+        ]
         if not after_msgs:
             return {"blocked": False, "bypassed_for": f"{category}_owner_prior_only"}
         owner_msgs = after_msgs
@@ -405,6 +471,7 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
     live_guard_cfg = perms.get("live_chat_guard") or {}
     live_guard_enabled = bool(live_guard_cfg.get("enabled", True))
     live_guard_secs = int(live_guard_cfg.get("window_secs") or 180)
+    live_guard_only_after = bool(live_guard_cfg.get("only_block_after_message", True))
     bot_info = decision_gate.get_bot_identity(cfg)
     bot_mentions = bot_info["bot_mention_names"]
     bot_group_oc_map = bot_info["group_oc_chat_ids"]
@@ -465,7 +532,11 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
         item["reply_identity"] = reply_identity
         if live_guard_enabled:
             lcg = check_event_live_chat_guard(
-                env_cfg, ev, live_guard_secs=live_guard_secs, owner_command_chat_ids=cmd_chats
+                env_cfg,
+                ev,
+                live_guard_secs=live_guard_secs,
+                owner_command_chat_ids=cmd_chats,
+                only_block_after_message=live_guard_only_after,
             )
         else:
             lcg = {"blocked": False}

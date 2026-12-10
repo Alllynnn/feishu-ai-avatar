@@ -95,7 +95,7 @@ cd feishu-ai-avatar
 > python3 scripts/setup.py --non-interactive --owner-name "你的飞书显示名" --larkx-dir ~/LarkAgentX
 > ```
 
-#### Windows（PowerShell）
+#### Windows（PowerShell，**请使用普通用户权限终端，勿用管理员终端**）
 
 ```powershell
 git clone https://github.com/Alllynnn/feishu-ai-avatar.git
@@ -107,6 +107,8 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RunSetup
 # 非交互式初始化示例：
 python scripts\setup.py --non-interactive --owner-name "你的飞书显示名" --larkx-dir "$env:USERPROFILE\LarkAgentX"
 ```
+
+> **提示**：请勿使用「以管理员身份运行」的 PowerShell 安装或启动守护进程，否则可能产生高权限孤儿监听进程，导致普通权限终端的 CIM 查询无法探测和停止它。`setup.py` 会自动只读探测本地 `LarkAgentX` 能力级别（标准上游 `larkx 2.1.0` vs 增强版）并匹配安全默认开关。
 
 ### 第 2 步：配置你的协作规范与项目路由
 
@@ -168,10 +170,12 @@ python3 scripts/feishu_reply.py --chat-id 1000000000000000001 --text "Hello Feis
 
 | 运行时 | 推荐接入方式 |
 | --- | --- |
-| **T3 Code** | 在总控线程创建 Webhook Scheduled Task → URL/Secret 填入 `webhook.json` → 总控通过 `router_state.py pull / launch / ack` 派发各真实业务项目线程 |
+| **T3 Code** | 在总控线程创建 Webhook Scheduled Task（**务必开启 `freshSession: true` 复用同一主控线程**）→ URL/Secret 填入 `webhook.json` → 总控通过 `router_state.py pull / launch / ack` 派发各真实业务项目线程 |
 | **Claude Code** | 单群即时监听直接安装 `skills/larkagentx-watch/SKILL.md` 搭配 `Monitor` 工具；全自动多通道可挂轻量本地 HTTP 桥接器触发 `claude -p` |
 | **Codex CLI** | 使用 `larkx_watch.py watch --state-file /tmp/cursor.json --wait 60` 无 `Monitor` 轮询模式，或接入本地 Webhook 桥接 |
 | **自定义 Agent / 工作流** | 监听 `webhook.json` 指向的本地 HTTP 端点，校验 `X-Webhook-Signature` 后读取 `router_state.py pull` JSON 并通过 `feishu_reply.py` 回复 |
+
+> **⚠️ T3 Code Webhook 单主控复用重要提示**：创建 T3 Code Webhook Scheduled Task 时，请务必开启 **`freshSession: true`（复用同一主控线程）**！如果未开启复用，每到达一条飞书消息 Webhook 都会在侧边栏新建一个重复的主控线程；开启后所有实时唤醒事件都会干净地在同一条主控线程中按 `freshSession` 轻路由处理并派发给专职线程。
 
 ---
 

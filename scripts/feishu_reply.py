@@ -256,6 +256,17 @@ def _choose_format(req_format: str, text: str, title: Optional[str]) -> str:
     return "plain"
 
 
+def _get_live_guard_policy(cfg_data: Dict[str, Any]) -> Dict[str, Any]:
+    perms = cfg_data.get("permissions") if isinstance(cfg_data, dict) else None
+    lcg = (perms or {}).get("live_chat_guard") if isinstance(perms, dict) else None
+    lcg = lcg if isinstance(lcg, dict) else {}
+    return {
+        "enabled": bool(lcg.get("enabled", True)),
+        "window_secs": int(lcg.get("window_secs") or 180),
+        "only_block_after_message": bool(lcg.get("only_block_after_message", True)),
+    }
+
+
 def _build_send_cmd(
     chat_id: str,
     root: Optional[str],
@@ -268,6 +279,8 @@ def _build_send_cmd(
     execute: bool,
     no_auto_at: bool,
     guard_reply_to: Optional[str] = None,
+    only_block_after_message: bool = True,
+    guard_after_ts: Optional[float] = None,
 ) -> List[str]:
     cmd = [
         sys.executable,
@@ -289,6 +302,10 @@ def _build_send_cmd(
         cmd.extend(["--quote", str(quote)])
     if guard_reply_to:
         cmd.extend(["--guard-reply-to", str(guard_reply_to)])
+    if guard_after_ts is not None and float(guard_after_ts) > 0.0:
+        cmd.extend(["--guard-after-ts", str(guard_after_ts)])
+    if not only_block_after_message:
+        cmd.append("--guard-any-recent")
     for item in at_list:
         cmd.extend(["--at", str(item)])
     if no_auto_at:
@@ -915,9 +932,10 @@ def _send_group_bot_reply(
         return 1
 
     bot_info = decision_gate.get_bot_identity(cfg_data)
+    lcg_policy = _get_live_guard_policy(cfg_data)
     reply_in_thread = bool(bot_target.get("reply_in_thread"))
     guard_block = None
-    if not args.force_after_owner and int(args.live_guard_secs or 0) > 0:
+    if not args.force_after_owner and lcg_policy["enabled"] and int(args.live_guard_secs or 0) > 0:
         guard_block = larkx_watch._check_owner_live_chat_guard(
             env_cfg,
             chat_id=str(args.chat_id),
@@ -928,6 +946,8 @@ def _send_group_bot_reply(
             reply_to_msg_id=args.reply_to or resolved.get("quote"),
             bot_sender_ids=bot_info["bot_numeric_ids"],
             bot_sender_names=bot_info["bot_names"],
+            only_block_after_message=lcg_policy["only_block_after_message"],
+            after_ts=getattr(args, "after_ts", None),
         )
 
     if args.execute and guard_block is not None:
@@ -1128,7 +1148,8 @@ def main() -> int:
     parser.add_argument("--text-file", default=None, help="Path to UTF-8 file containing reply text")
     parser.add_argument("--text-stdin", action="store_true", help="Read reply text from stdin")
     parser.add_argument("--force-after-owner", action="store_true", help="Bypass live_chat_guard ONLY for owner_ai_summon")
-    parser.add_argument("--live-guard-secs", type=int, default=180)
+    parser.add_argument("--live-guard-secs", type=int, default=None, help="Override live_chat_guard window_secs (default from config.json or 180)")
+    parser.add_argument("--after-ts", type=float, default=None, help="Unix timestamp (seconds or ms) of trigger event for live_chat_guard strict-after check")
     parser.add_argument("--source-thread", default="", help="Caller T3 thread_id for audit log")
     parser.add_argument("--summary", default="", help="Short summary for dispatch log")
     parser.add_argument("--kind", default="direct_reply", help="Audit log action kind (e.g. direct_reply, instant_ack)")
@@ -1144,6 +1165,9 @@ def main() -> int:
 
     cfg_path = Path(args.config).expanduser()
     cfg_data = _load_config(cfg_path)
+    lcg_policy = _get_live_guard_policy(cfg_data)
+    if args.live_guard_secs is None:
+        args.live_guard_secs = lcg_policy["window_secs"] if lcg_policy["enabled"] else 0
 
     # Auto-route owner <-> bot DM through real bot push instead of user-mode self-DM
     if args.as_identity != "user":
@@ -1197,10 +1221,12 @@ def main() -> int:
         fmt=fmt,
         title=args.title,
         force_after_owner=args.force_after_owner,
-        live_guard_secs=args.live_guard_secs,
+        live_guard_secs=int(args.live_guard_secs or 0),
         execute=args.execute,
         no_auto_at=args.no_auto_at,
         guard_reply_to=args.reply_to or resolved["quote"],
+        only_block_after_message=lcg_policy["only_block_after_message"],
+        guard_after_ts=args.after_ts,
     )
 
     proc = subprocess.run(
@@ -1234,10 +1260,12 @@ def main() -> int:
             fmt=fmt,
             title=args.title,
             force_after_owner=args.force_after_owner,
-            live_guard_secs=args.live_guard_secs,
+            live_guard_secs=int(args.live_guard_secs or 0),
             execute=True,
             no_auto_at=args.no_auto_at,
             guard_reply_to=args.reply_to or fallback_quote,
+            only_block_after_message=lcg_policy["only_block_after_message"],
+            guard_after_ts=args.after_ts,
         )
         proc = subprocess.run(
             fb_cmd,

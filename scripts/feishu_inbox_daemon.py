@@ -70,7 +70,7 @@ FEISHU_REPLY_PY = SCRIPT_DIR / "feishu_reply.py"
 DEFAULT_MENTION_NAMES: List[str] = []
 
 DEFAULT_BACKFILL_CFG: Dict[str, Any] = {
-    "enabled": True,
+    "enabled": False,
     "interval_secs": 75.0,
     "feed_count": 40,
     "max_chats_per_run": 6,
@@ -274,8 +274,16 @@ def _append_queue(queue_path: Path, payload: Dict[str, Any]) -> None:
 _LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 
 
-def _has_recent_readonly_db_error(log_path: Optional[Path], now: float, window_secs: float = 120.0) -> bool:
+def _has_recent_log_pattern(
+    log_path: Optional[Path],
+    now: float,
+    patterns: Tuple[str, ...],
+    window_secs: float = 120.0,
+) -> bool:
     if log_path is None or not log_path.is_file():
+        return False
+    lowered_pats = tuple(p.lower() for p in patterns if p)
+    if not lowered_pats:
         return False
     try:
         size = log_path.stat().st_size
@@ -284,7 +292,8 @@ def _has_recent_readonly_db_error(log_path: Optional[Path], now: float, window_s
                 f.seek(size - 16384)
             tail = f.read().decode("utf-8", errors="replace")
         for line in reversed(tail.splitlines()):
-            if "attempt to write a readonly database" not in line.lower():
+            low = line.lower()
+            if not any(pat in low for pat in lowered_pats):
                 continue
             m = _LOG_TS_RE.match(line.strip())
             if not m:
@@ -297,6 +306,68 @@ def _has_recent_readonly_db_error(log_path: Optional[Path], now: float, window_s
         return False
 
 
+def _has_recent_readonly_db_error(log_path: Optional[Path], now: float, window_secs: float = 120.0) -> bool:
+    return _has_recent_log_pattern(
+        log_path,
+        now,
+        ("attempt to write a readonly database",),
+        window_secs=window_secs,
+    )
+
+
+def _log_file_size(log_path: Optional[Path]) -> int:
+    if log_path is None or not log_path.is_file():
+        return 0
+    try:
+        return max(0, int(log_path.stat().st_size))
+    except OSError:
+        return 0
+
+
+def _scan_log_since_offset(
+    log_path: Optional[Path],
+    start_offset: int,
+    patterns: Tuple[str, ...],
+    max_read_bytes: int = 1_048_576,
+) -> Tuple[bool, int]:
+    """Scan newly appended bytes in `log_path` after `start_offset` (resets to 0 on rotation/truncation).
+
+    Matches any line containing any pattern regardless of whether the line has a timestamp prefix
+    (e.g. Python traceback tail lines like `AuthExpired: session expired`).
+    Returns `(matched, current_file_size)`.
+    """
+    if log_path is None or not log_path.is_file():
+        return False, 0
+    lowered_pats = tuple(p.lower() for p in patterns if p)
+    try:
+        size = max(0, int(log_path.stat().st_size))
+        eff_offset = max(0, int(start_offset))
+        if size < eff_offset:
+            eff_offset = 0
+        if not lowered_pats or size <= eff_offset:
+            return False, size
+        read_start = max(eff_offset, size - max(1024, int(max_read_bytes)))
+        with open(log_path, "rb") as f:
+            f.seek(read_start)
+            chunk = f.read(size - read_start).decode("utf-8", errors="replace")
+        for line in chunk.splitlines():
+            low = line.lower()
+            if any(pat in low for pat in lowered_pats):
+                return True, size
+        return False, size
+    except Exception:
+        return False, max(0, int(start_offset))
+
+
+def _has_recent_auth_expired_error(log_path: Optional[Path], now: float, window_secs: float = 120.0) -> bool:
+    return _has_recent_log_pattern(
+        log_path,
+        now,
+        ("auth_expired", "authexpired"),
+        window_secs=window_secs,
+    )
+
+
 def _assess_listener_health(
     procs: List[Dict[str, Any]],
     health_path: Optional[Path],
@@ -304,8 +375,16 @@ def _assess_listener_health(
     now: float,
     health_cfg: Optional[Dict[str, Any]] = None,
     listener_seen_since_ts: float = 0.0,
+    health_file_seen: bool = False,
+    log_start_offset: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Evaluate whether receive-only larkx.cli listen is healthy, down, or wedged/stale."""
+    """Evaluate whether receive-only larkx.cli listen is healthy, down, or wedged/stale.
+
+    Upstream standard `larkx 2.1.0` does not emit `listener_health.json`. When that file has
+    never existed, health checks gracefully degrade to process-liveness + incremental log-offset
+    monitoring (catching even timestamp-less `AuthExpired` traceback lines without re-reading
+    historical log entries) instead of falsely restarting healthy listeners after `stale_heartbeat_secs`.
+    """
     if not procs:
         return {"healthy": False, "action": "start", "reason": "not_running"}
     if any(p.get("has_agent") for p in procs):
@@ -321,14 +400,36 @@ def _assess_listener_health(
     grace_secs = max(15.0, float(cfg.get("startup_grace_secs") or 90.0))
     ro_window = max(30.0, float(cfg.get("readonly_db_window_secs") or 120.0))
 
+    next_log_offset: Optional[int] = None
+    if log_start_offset is not None:
+        auth_hit, next_log_offset = _scan_log_since_offset(
+            log_path,
+            int(log_start_offset),
+            ("auth_expired", "authexpired"),
+        )
+    else:
+        auth_hit = _has_recent_auth_expired_error(log_path, now, window_secs=ro_window)
+
+    def _with_offset(res: Dict[str, Any]) -> Dict[str, Any]:
+        if next_log_offset is not None:
+            res["log_offset"] = next_log_offset
+        return res
+
     if _has_recent_readonly_db_error(log_path, now, window_secs=ro_window):
-        return {"healthy": False, "action": "restart", "reason": "readonly_database_handle"}
+        return _with_offset({"healthy": False, "action": "restart", "reason": "readonly_database_handle"})
+
+    if auth_hit:
+        return _with_offset({"healthy": False, "action": "restart", "reason": "auth_expired_in_log"})
 
     if listener_seen_since_ts > 0 and (now - listener_seen_since_ts) < grace_secs:
-        return {"healthy": True, "action": "ok", "reason": "startup_grace"}
+        return _with_offset({"healthy": True, "action": "ok", "reason": "startup_grace"})
+
+    health_exists = bool(health_path is not None and health_path.is_file())
+    if not health_exists and not health_file_seen:
+        return _with_offset({"healthy": True, "action": "ok", "reason": "process_alive_no_health_file"})
 
     running_pids = {int(p["pid"]) for p in procs if p.get("pid")}
-    hdata = _load_json(health_path) if health_path is not None else None
+    hdata = _load_json(health_path) if health_exists else None
     if isinstance(hdata, dict) and int(hdata.get("pid") or 0) in running_pids:
         state = str(hdata.get("state") or "")
         updated_at = float(hdata.get("updated_at") or 0.0)
@@ -341,27 +442,33 @@ def _assess_listener_health(
         if state in ("disconnected", "heartbeat_failed", "connecting") and updated_at > 0:
             age = now - updated_at
             if age >= stale_secs:
-                return {
+                return _with_offset(
+                    {
+                        "healthy": False,
+                        "action": "restart",
+                        "reason": f"state={state}_stale({int(age)}s)",
+                    }
+                )
+        if last_alive > 0 and (now - last_alive) >= stale_secs:
+            return _with_offset(
+                {
                     "healthy": False,
                     "action": "restart",
-                    "reason": f"state={state}_stale({int(age)}s)",
+                    "reason": f"heartbeat_stale({int(now - last_alive)}s)",
                 }
-        if last_alive > 0 and (now - last_alive) >= stale_secs:
-            return {
+            )
+        return _with_offset({"healthy": True, "action": "ok", "reason": "healthy_heartbeat"})
+
+    # Health file previously existed or exists with stale PID after long runtime -> wedged
+    if listener_seen_since_ts > 0 and (now - listener_seen_since_ts) >= max(grace_secs, stale_secs):
+        return _with_offset(
+            {
                 "healthy": False,
                 "action": "restart",
-                "reason": f"heartbeat_stale({int(now - last_alive)}s)",
+                "reason": "health_file_missing_or_pid_mismatch",
             }
-        return {"healthy": True, "action": "ok", "reason": "healthy_heartbeat"}
-
-    # Health file missing or stale PID after long runtime -> wedged or pre-health-file listener
-    if listener_seen_since_ts > 0 and (now - listener_seen_since_ts) >= max(grace_secs, stale_secs):
-        return {
-            "healthy": False,
-            "action": "restart",
-            "reason": "health_file_missing_or_pid_mismatch",
-        }
-    return {"healthy": True, "action": "ok", "reason": "waiting_health_file"}
+        )
+    return _with_offset({"healthy": True, "action": "ok", "reason": "waiting_health_file"})
 
 
 def _ensure_receive_only_listener(
@@ -380,16 +487,24 @@ def _ensure_receive_only_listener(
     now = time.time()
     hs = health_state if isinstance(health_state, dict) else {}
     pid_path = cfg.pid_path if cfg is not None else None
+    health_path = cfg.health_path if cfg is not None else None
+    log_path = cfg.log_path if cfg is not None else None
     procs = larkx_watch.find_listener_procs(pid_path=pid_path)
     pids = tuple(sorted(int(p["pid"]) for p in procs if p.get("pid")))
     if pids != hs.get("last_pids"):
         hs["last_pids"] = pids
         hs["seen_since_ts"] = now if pids else 0.0
+        hs["log_offset"] = _log_file_size(log_path)
+    elif "log_offset" not in hs:
+        hs["log_offset"] = _log_file_size(log_path)
+    elif _log_file_size(log_path) < int(hs.get("log_offset") or 0):
+        # Log file was rotated or truncated: scan from byte 0
+        hs["log_offset"] = 0
 
     listener_cfg = (gate_cfg.get("listener") if isinstance(gate_cfg, dict) else {}) or {}
     hcfg = listener_cfg.get("health_check") if isinstance(listener_cfg, dict) else None
-    health_path = cfg.health_path if cfg is not None else None
-    log_path = cfg.log_path if cfg is not None else None
+    if health_path is not None and health_path.is_file():
+        hs["health_file_seen"] = True
     assessment = _assess_listener_health(
         procs,
         health_path,
@@ -397,9 +512,13 @@ def _ensure_receive_only_listener(
         now,
         health_cfg=hcfg,
         listener_seen_since_ts=float(hs.get("seen_since_ts") or 0.0),
+        health_file_seen=bool(hs.get("health_file_seen", False)),
+        log_start_offset=int(hs.get("log_offset") or 0),
     )
 
     if assessment["action"] == "ok":
+        if "log_offset" in assessment:
+            hs["log_offset"] = int(assessment["log_offset"])
         return last_alert_ts, False
     if assessment["action"] == "warn_agent":
         _log(f"ERROR detected larkx listener with --agent flag: {procs}")
@@ -442,17 +561,18 @@ def _ensure_receive_only_listener(
             encoding="utf-8",
             errors="replace",
             env=platform_compat.utf8_env(),
-            timeout=35,
+            timeout=50,
             **platform_compat.subprocess_hidden_kwargs(),
         )
         out = (proc.stdout or proc.stderr or "").strip()
         _log(f"ensure-listener rc={proc.returncode} out={out[:400]}")
+        hs["log_offset"] = _log_file_size(log_path)
         if proc.returncode == 0:
             restarted = True
             new_procs = larkx_watch.find_listener_procs(pid_path=pid_path)
             hs["last_pids"] = tuple(sorted(int(p["pid"]) for p in new_procs if p.get("pid")))
             hs["seen_since_ts"] = time.time()
-        elif "AUTH_EXPIRED" in out:
+        if assessment.get("reason") == "auth_expired_in_log" or (proc.returncode != 0 and "AUTH_EXPIRED" in out):
             now_alert = time.time()
             if now_alert - last_alert_ts >= 1800:
                 payload = {
@@ -477,7 +597,7 @@ def _ensure_receive_only_listener(
                             "root_id": "",
                             "parent_id": "",
                             "anchor": "",
-                            "content": f"LarkAgentX WebSocket 登录态已失效（AUTH_EXPIRED），请提醒用户重新扫码/登录以恢复飞书实时监听。详情：{out[:240]}",
+                            "content": f"LarkAgentX WebSocket 登录态已失效（AUTH_EXPIRED），请提醒用户重新扫码/登录以恢复飞书实时监听。详情：{(out or assessment.get('reason', ''))[:240]}",
                             "gate": {
                                 "layer": "daemon",
                                 "category": "system_alert",
@@ -996,6 +1116,7 @@ def _serialize_event(row: sqlite3.Row, dec: Dict[str, Any], db_path: Path, max_c
     return {
         "id": int(row["id"]),
         "msg_id": str(row["msg_id"] or ""),
+        "create_time": larkx_watch._norm_epoch_secs(row["create_time"]),
         "time": larkx_watch.format_ts(row["create_time"]),
         "chat_id": str(row["chat_id"] or ""),
         "chat_name": str(row["chat_name"] or ""),
@@ -1118,7 +1239,7 @@ def _serialize_reaction_event(r: Dict[str, Any], dec: Dict[str, Any], my_uid: st
     op_name = str(r.get("operator_name") or "") or op_id
     emoji = str(r.get("emoji_type") or "")
     action = str(r.get("action") or "add")
-    act_ts = int(r.get("action_time") or 0)
+    act_ts = larkx_watch._norm_epoch_secs(r.get("action_time"))
     target_content = str(r.get("target_content") or "").replace("\n", " ").strip()
     target_preview = target_content[:200] + ("…" if len(target_content) > 200 else "")
     cat = str(dec.get("category") or "")
@@ -1617,6 +1738,87 @@ def main() -> int:
             return 1
 
 
+def _resolve_mention_names(
+    cli_mentions: Optional[List[str]],
+    gate_cfg: Optional[Dict[str, Any]],
+) -> List[str]:
+    """Resolve active @mention names: CLI flags override config.json listener.mention_names."""
+    explicit = larkx_watch._parse_csv_arg(cli_mentions)
+    if explicit:
+        return explicit
+    listener = (gate_cfg.get("listener") if isinstance(gate_cfg, dict) else None) or {}
+    if isinstance(listener, dict):
+        raw = listener.get("mention_names")
+        names: List[str] = []
+        if isinstance(raw, str):
+            names = larkx_watch._parse_csv_arg([raw])
+        elif isinstance(raw, list):
+            for item in raw:
+                s = str(item or "").strip()
+                if s and s not in names:
+                    names.append(s)
+        if names:
+            return names
+        owner_name = str(listener.get("owner_name") or "").strip()
+        if owner_name and owner_name != "YourName":
+            return [owner_name]
+    return list(DEFAULT_MENTION_NAMES)
+
+
+def _filter_events_for_flush(
+    raw_evs: List[Dict[str, Any]],
+    *,
+    lane_name: str,
+    cfg: larkx_watch.EnvConfig,
+    gate_cfg_live: Dict[str, Any],
+    bot_info: Dict[str, Any],
+    flush_ai_sent_ids: set,
+    lcg_enabled: bool,
+    lcg_window_secs: int,
+    lcg_only_after: bool = True,
+    log_fn: Any = None,
+) -> List[Dict[str, Any]]:
+    """Re-check self-echo and live_chat_guard right before flushing a debounced lane batch."""
+    log = log_fn or _log
+    owner_cmd_chats = router_state._owner_command_chat_ids(gate_cfg_live) | set(_OWNER_COMMAND_CHAT_IDS)
+    evs: List[Dict[str, Any]] = []
+    for ev in raw_evs:
+        ev_kind = str(ev.get("event_kind") or "message").strip().lower()
+        ev_mid = str(ev.get("msg_id") or "").strip()
+        ev_dir = str(ev.get("direction") or "").lower()
+        ev_sid = str(ev.get("sender_id") or "").strip()
+        ev_sname = str(ev.get("sender_name") or "").strip()
+        if ev_kind != "reaction" and ev_dir == "out" and (ev_sname == "我" or (ev_mid and ev_mid in flush_ai_sent_ids)):
+            log(
+                f"IGNORED_ON_FLUSH lane={lane_name} id={ev.get('id')} "
+                f"chat={ev.get('chat_id')}({ev.get('chat_name')}) reason=ai_self_echo"
+            )
+            continue
+        if ev_sid in bot_info["bot_numeric_ids"] or ev_sname in bot_info["bot_names"]:
+            log(
+                f"IGNORED_ON_FLUSH lane={lane_name} id={ev.get('id') or ev.get('reaction_id')} "
+                f"chat={ev.get('chat_id')}({ev.get('chat_name')}) reason=bot_self_echo"
+            )
+            continue
+        if lcg_enabled:
+            lcg = router_state.check_event_live_chat_guard(
+                cfg,
+                ev,
+                live_guard_secs=lcg_window_secs,
+                owner_command_chat_ids=owner_cmd_chats,
+                only_block_after_message=lcg_only_after,
+            )
+            if lcg.get("blocked"):
+                log(
+                    f"IGNORED_ON_FLUSH lane={lane_name} id={ev.get('id') or ev.get('reaction_id')} "
+                    f"chat={ev.get('chat_id')}({ev.get('chat_name')}) "
+                    f"sender={ev.get('sender_name')} reason=live_chat_guard({lcg.get('reason', '')})"
+                )
+                continue
+        evs.append(ev)
+    return evs
+
+
 def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] = None) -> int:
     eff_paths = paths if paths is not None else _resolve_daemon_paths(args)
     state_dir = eff_paths["state_dir"]
@@ -1628,7 +1830,9 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
     backfill_state_path = eff_paths["backfill_state_file"]
     queue_file = eff_paths["queue_file"]
     gate_env_path = Path(args.gate_env).expanduser().resolve() if args.gate_env else None
-    mention_names = larkx_watch._parse_csv_arg(args.mention_name) or list(DEFAULT_MENTION_NAMES)
+    gate_cfg_init = _load_json(gate_cfg_path) or {}
+    cli_mention_names = larkx_watch._parse_csv_arg(args.mention_name)
+    mention_names = _resolve_mention_names(cli_mention_names, gate_cfg_init)
 
     cfg = larkx_watch.EnvConfig()
     my_uid = cfg.my_user_id()
@@ -1638,7 +1842,6 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
         f"cursor={cursor_path} gate_cfg={gate_cfg_path} mentions={mention_names}"
     )
 
-    gate_cfg_init = _load_json(gate_cfg_path) or {}
     listener_health_state: Dict[str, Any] = {}
     last_alert_ts = 0.0
     last_alert_ts, _ = _ensure_receive_only_listener(
@@ -1710,6 +1913,14 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
             gate_cfg_live, webhook_cfg_path, state_dir=state_dir
         )
 
+        live_mention_names = _resolve_mention_names(cli_mention_names, gate_cfg_live)
+        if live_mention_names != mention_names:
+            mention_names = live_mention_names
+            _log(f"Reloaded listener.mention_names={mention_names}")
+        listener_live = (gate_cfg_live.get("listener") if isinstance(gate_cfg_live, dict) else None) or {}
+        include_at_all_live = bool(listener_live.get("include_at_all", False)) if isinstance(listener_live, dict) else False
+        owner_cmd_chats_live = router_state._owner_command_chat_ids(gate_cfg_live) | set(_OWNER_COMMAND_CHAT_IDS)
+
         bot_info = decision_gate.get_bot_identity(gate_cfg_live)
         ai_sent_ids_now = larkx_watch._load_ai_sent_ids()
         try:
@@ -1721,8 +1932,8 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                 my_uid=my_uid,
                 inbox=True,
                 mention_names=mention_names,
-                include_at_all=False,
-                ignore_chat_ids=list(_OWNER_COMMAND_CHAT_IDS),
+                include_at_all=include_at_all_live,
+                ignore_chat_ids=list(owner_cmd_chats_live),
                 ignore_sender_ids=list(bot_info["bot_numeric_ids"]),
                 ignore_sender_names=list(bot_info["bot_names"]),
                 bot_mention_names=bot_info["bot_mention_names"],
@@ -1794,6 +2005,7 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
         lcg_cfg = (perms_live or {}).get("live_chat_guard") if isinstance(perms_live, dict) else {}
         lcg_enabled = bool((lcg_cfg or {}).get("enabled", True))
         lcg_window_secs = int((lcg_cfg or {}).get("window_secs") or 180)
+        lcg_only_after = bool((lcg_cfg or {}).get("only_block_after_message", True))
 
         if rows:
             eval_results = _evaluate_inbound_rows_batch(
@@ -1837,7 +2049,8 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                         cfg,
                         ev,
                         live_guard_secs=lcg_window_secs,
-                        owner_command_chat_ids=router_state._owner_command_chat_ids(gate_cfg_live) | set(_OWNER_COMMAND_CHAT_IDS),
+                        owner_command_chat_ids=owner_cmd_chats_live,
+                        only_block_after_message=lcg_only_after,
                     )
                     if lcg.get("blocked"):
                         _log(
@@ -1873,7 +2086,8 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                         cfg,
                         rev,
                         live_guard_secs=lcg_window_secs,
-                        owner_command_chat_ids=set(_OWNER_COMMAND_CHAT_IDS),
+                        owner_command_chat_ids=owner_cmd_chats_live,
+                        only_block_after_message=lcg_only_after,
                     )
                     if lcg.get("blocked"):
                         _log(
@@ -1906,40 +2120,17 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
             # Re-check live_chat_guard and ai_sent_ids right before flushing to catch manual owner replies
             # or late-recorded AI sent IDs that occurred during the debounce window (4-12s).
             flush_ai_sent_ids = larkx_watch._load_ai_sent_ids()
-            evs: List[Dict[str, Any]] = []
-            for ev in raw_evs:
-                ev_kind = str(ev.get("event_kind") or "message").strip().lower()
-                ev_mid = str(ev.get("msg_id") or "").strip()
-                ev_dir = str(ev.get("direction") or "").lower()
-                ev_sid = str(ev.get("sender_id") or "").strip()
-                ev_sname = str(ev.get("sender_name") or "").strip()
-                if ev_kind != "reaction" and ev_dir == "out" and (ev_sname == "我" or (ev_mid and ev_mid in flush_ai_sent_ids)):
-                    _log(
-                        f"IGNORED_ON_FLUSH lane={lane_name} id={ev.get('id')} "
-                        f"chat={ev.get('chat_id')}({ev.get('chat_name')}) reason=ai_self_echo"
-                    )
-                    continue
-                if ev_sid in bot_info["bot_numeric_ids"] or ev_sname in bot_info["bot_names"]:
-                    _log(
-                        f"IGNORED_ON_FLUSH lane={lane_name} id={ev.get('id') or ev.get('reaction_id')} "
-                        f"chat={ev.get('chat_id')}({ev.get('chat_name')}) reason=bot_self_echo"
-                    )
-                    continue
-                if lcg_enabled:
-                    lcg = router_state.check_event_live_chat_guard(
-                        cfg,
-                        ev,
-                        live_guard_secs=lcg_window_secs,
-                        owner_command_chat_ids=set(_OWNER_COMMAND_CHAT_IDS),
-                    )
-                    if lcg.get("blocked"):
-                        _log(
-                            f"IGNORED_ON_FLUSH lane={lane_name} id={ev.get('id') or ev.get('reaction_id')} "
-                            f"chat={ev.get('chat_id')}({ev.get('chat_name')}) "
-                            f"sender={ev.get('sender_name')} reason=live_chat_guard({lcg.get('reason', '')})"
-                        )
-                        continue
-                evs.append(ev)
+            evs = _filter_events_for_flush(
+                raw_evs,
+                lane_name=lane_name,
+                cfg=cfg,
+                gate_cfg_live=gate_cfg_live,
+                bot_info=bot_info,
+                flush_ai_sent_ids=flush_ai_sent_ids,
+                lcg_enabled=lcg_enabled,
+                lcg_window_secs=lcg_window_secs,
+                lcg_only_after=lcg_only_after,
+            )
 
             if not evs:
                 continue

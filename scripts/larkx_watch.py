@@ -488,6 +488,19 @@ def cmd_status(cfg: EnvConfig, args: argparse.Namespace) -> int:
         except Exception:
             health_info = None
 
+    pid_file_info = _read_listener_pid_info(cfg.pid_path)
+    elevated_hint = ""
+    if (
+        platform_compat.IS_WINDOWS
+        and not procs
+        and isinstance(pid_file_info, dict)
+        and pid_file_info.get("alive")
+    ):
+        elevated_hint = (
+            "listener.pid points to a live PID that standard-user CIM could not inspect. "
+            "如曾用管理员终端启动过旧进程，普通权限终端的 CIM 可能读不到其命令行，请在原管理员终端停止旧进程后改用普通权限运行。"
+        )
+
     result = {
         "larkx_dir": str(cfg.larkx_dir),
         "data_dir": str(cfg.data_dir),
@@ -500,12 +513,14 @@ def cmd_status(cfg: EnvConfig, args: argparse.Namespace) -> int:
         },
         "listener_running": len(procs) > 0,
         "listener_procs": procs,
-        "listener_pid_file": _read_listener_pid_info(cfg.pid_path),
+        "listener_pid_file": pid_file_info,
         "listener_health": health_info,
         "db": db_info,
         "auth": auth_info,
         "lark_cli_path": platform_compat.find_lark_cli(),
     }
+    if elevated_hint:
+        result["elevated_process_hint"] = elevated_hint
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
@@ -589,9 +604,15 @@ def cmd_ensure_listener(cfg: EnvConfig, args: argparse.Namespace) -> int:
         os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
     )
 
+    listener_python = (
+        platform_compat.find_pythonw(cfg.venv_python)
+        if platform_compat.IS_WINDOWS
+        else cfg.venv_python
+    )
+
     with open(cfg.log_path, "ab") as log_f:
         proc = subprocess.Popen(
-            [str(cfg.venv_python), "-m", "larkx.cli", "listen"],
+            [str(listener_python), "-m", "larkx.cli", "listen"],
             cwd=str(cfg.larkx_dir),
             env=env,
             stdin=subprocess.DEVNULL,
@@ -604,7 +625,7 @@ def cmd_ensure_listener(cfg: EnvConfig, args: argparse.Namespace) -> int:
         pid_meta = {
             "pid": proc.pid,
             "started_at": datetime.now().isoformat(timespec="seconds"),
-            "exe": str(cfg.venv_python),
+            "exe": str(listener_python),
             "cmd_marker": "larkx.cli listen",
         }
         platform_compat.atomic_write_text(cfg.pid_path, json.dumps(pid_meta, ensure_ascii=False, indent=2) + "\n")
@@ -668,11 +689,18 @@ def cmd_ensure_listener(cfg: EnvConfig, args: argparse.Namespace) -> int:
 def cmd_stop_listener(cfg: EnvConfig, args: argparse.Namespace) -> int:
     procs = find_listener_procs(pid_path=cfg.pid_path)
     if not procs:
+        pid_info = _read_listener_pid_info(cfg.pid_path)
+        payload: Dict[str, Any] = {"ok": True, "status": "NOT_RUNNING"}
+        if platform_compat.IS_WINDOWS and isinstance(pid_info, dict) and pid_info.get("alive"):
+            payload["hint"] = (
+                "No CIM-verified listener found, though listener.pid references a live PID (NOT killed for safety). "
+                "如曾用管理员终端启动过旧进程，普通权限终端的 CIM 可能读不到其命令行，请以普通权限重装或在原管理员终端停止旧进程。"
+            )
         try:
             cfg.pid_path.unlink(missing_ok=True)
         except OSError:
             pass
-        print(json.dumps({"ok": True, "status": "NOT_RUNNING"}, ensure_ascii=False))
+        print(json.dumps(payload, ensure_ascii=False))
         return 0
     stopped: List[int] = []
     for p in procs:
@@ -2763,6 +2791,21 @@ def _is_owner_summon_for_guard(text: str, bot_names: Optional[Set[str]] = None) 
     return False
 
 
+def _norm_epoch_secs(val: Any) -> float:
+    """Normalize unix timestamp (seconds, milliseconds, or nanoseconds) to float seconds without truncating ms."""
+    if val is None or val == "":
+        return 0.0
+    try:
+        ts = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if ts > 1e14:  # nanoseconds -> seconds
+        ts /= 1_000_000_000.0
+    elif ts > 1e11:  # milliseconds -> seconds
+        ts /= 1000.0
+    return ts if ts > 0.0 else 0.0
+
+
 def _check_owner_live_chat_guard(
     cfg: EnvConfig,
     chat_id: str,
@@ -2773,19 +2816,34 @@ def _check_owner_live_chat_guard(
     reply_to_msg_id: Optional[str] = None,
     bot_sender_ids: Optional[Set[str]] = None,
     bot_sender_names: Optional[Set[str]] = None,
+    *,
+    only_block_after_message: bool = True,
+    after_ts: Optional[float] = None,
+    after_msg_id: Optional[str] = None,
+    after_db_id: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """Pre-send hard guard against interrupting the owner's live manual chat.
 
     Checks `messages.db` at send time for any human-sent (`direction='out'` and NOT
-    recorded in `AI_SENT_IDS_FILE`) reply that arrived after `reply_to_msg_id`/`quote_id`
-    or within `live_guard_secs` in a P2P chat (or same topic/quote in group chats).
+    recorded in `AI_SENT_IDS_FILE`) reply in a P2P chat (or same topic/quote in group chats).
+
+    When `only_block_after_message=True` (default) and a target message reference is available
+    (`reply_to_msg_id` / `quote_id` / `after_msg_id` / `after_db_id` / `after_ts`):
+    - Compares exact float-second timestamps first (preserving millisecond precision so out-of-order
+      SQLite row IDs never invert ordering within the same second).
+    - Breaks exact timestamp ties (`owner_ts == ref_ts`) by numeric Feishu msg_id, then DB row ID,
+      or conservatively blocks when only `after_ts` is supplied (excluding identical `msg_id`).
+    - When explicit `after_ts` is strictly newer than the DB timestamp of `reply_to_msg_id` (e.g. a
+      colleague reacting to an older message), `after_ts` takes precedence and the older message's
+      ID/row ID is NOT used as the trigger reference.
+    - Falls back to the pure `live_guard_secs` recency window only when no target message reference
+      is provided (or when `only_block_after_message=False`).
 
     In multi-turn AI/bot topics:
     - Owner messages that explicitly summon AI/bot (`@BotName` / leading `ai`) are NOT
       treated as manual human takeover.
     - When replying directly to an owner message (`q_direction == 'out'`), that target
-      message itself does not block its own reply (only a *newer* manual owner message
-      `r_id > q_db_id` blocks).
+      message itself does not block its own reply (only a *newer* manual owner message blocks).
     - An earlier owner message inside a topic that AI/bot has ALREADY replied after
       (`latest_ai_topic_id > r_id` and `q_db_id > r_id`) does not falsely block a later
       colleague follow-up in that topic.
@@ -2795,22 +2853,25 @@ def _check_owner_live_chat_guard(
     ai_sent_ids = _load_ai_sent_ids()
     b_sids = bot_sender_ids if bot_sender_ids is not None else DEFAULT_BOT_SENDER_IDS
     b_snames = bot_sender_names if bot_sender_names is not None else DEFAULT_BOT_SENDER_NAMES
-    now_ts = int(time.time())
-    target_mid = str(reply_to_msg_id or quote_id or "").strip() or None
+    now_ts = time.time()
+    target_mid = str(after_msg_id or reply_to_msg_id or quote_id or "").strip() or None
+    explicit_after_ts = _norm_epoch_secs(after_ts)
     con = open_ro_db(cfg.db_path)
     try:
-        q_db_id: Optional[int] = None
+        db_q_id: Optional[int] = None
+        db_q_ts = 0.0
         q_direction = ""
         chat_type = 0
         if target_mid:
             qrow = con.execute(
-                "SELECT id, chat_type, direction FROM messages WHERE msg_id = ? LIMIT 1",
+                "SELECT id, chat_type, direction, create_time FROM messages WHERE msg_id = ? LIMIT 1",
                 (target_mid,),
             ).fetchone()
             if qrow is not None:
-                q_db_id = int(qrow["id"])
+                db_q_id = int(qrow["id"])
                 chat_type = int(qrow["chat_type"] or 0)
                 q_direction = str(qrow["direction"] or "").strip().lower()
+                db_q_ts = _norm_epoch_secs(qrow["create_time"])
         if chat_type == 0:
             crow = con.execute(
                 "SELECT chat_type FROM messages WHERE chat_id = ? AND chat_type > 0 ORDER BY id DESC LIMIT 1",
@@ -2851,6 +2912,54 @@ def _check_owner_live_chat_guard(
     finally:
         con.close()
 
+    # Resolve effective trigger reference: explicit_after_ts strictly newer than the older
+    # replied-to message (e.g. reaction action_time) MUST NOT be overwritten by db_q_ts,
+    # and the older message's ID/row ID must not be treated as the trigger reference.
+    explicit_after_db_id: Optional[int] = (
+        int(after_db_id) if (after_db_id is not None and int(after_db_id) > 0) else None
+    )
+    if explicit_after_ts > 0.0 and db_q_ts > 0.0 and explicit_after_ts > db_q_ts:
+        ref_ts = explicit_after_ts
+        ref_mid: Optional[str] = None
+        ref_db_id: Optional[int] = None
+    elif explicit_after_ts > 0.0:
+        ref_ts = max(explicit_after_ts, db_q_ts)
+        if db_q_ts > 0.0:
+            ref_mid = target_mid
+            ref_db_id = db_q_id if db_q_id is not None else explicit_after_db_id
+        else:
+            ref_mid = target_mid if after_msg_id else (target_mid if db_q_id is not None else None)
+            ref_db_id = db_q_id if db_q_id is not None else explicit_after_db_id
+    else:
+        ref_ts = db_q_ts
+        ref_mid = target_mid
+        ref_db_id = db_q_id if db_q_id is not None else explicit_after_db_id
+
+    has_msg_ref = (ref_db_id is not None and ref_db_id > 0) or (ref_ts > 0.0) or bool(ref_mid)
+    enforce_strict_after = bool(only_block_after_message) and has_msg_ref
+
+    def _is_owner_after_target(r_id: int, r_mid: str, r_ts: float) -> bool:
+        if ref_mid and r_mid == ref_mid:
+            return False
+        if r_ts > 0.0 and ref_ts > 0.0:
+            if r_ts > ref_ts:
+                return True
+            if r_ts < ref_ts:
+                return False
+            # Exact timestamp tie: compare numeric Feishu msg_id first, then DB row ID.
+            if ref_mid and r_mid.isdigit() and ref_mid.isdigit():
+                return int(r_mid) > int(ref_mid)
+            if ref_db_id is not None and ref_db_id > 0:
+                return r_id > ref_db_id
+            # Only after_ts supplied (no msg_id/db_id tie-breaker) and not the same message:
+            # conservatively block same-timestamp owner messages to avoid interrupting live chat.
+            return True
+        if ref_mid and r_mid.isdigit() and ref_mid.isdigit():
+            return int(r_mid) > int(ref_mid)
+        if ref_db_id is not None and ref_db_id > 0:
+            return r_id > ref_db_id
+        return False
+
     blocking: List[Dict[str, Any]] = []
     for r in out_rows:
         mid = str(r["msg_id"] or "").strip()
@@ -2861,18 +2970,17 @@ def _check_owner_live_chat_guard(
         if target_mid and mid == target_mid and q_direction == "out":
             continue
         raw_content = str(r["content"] or "").strip()
-        r_ts = int(r["create_time"] or 0)
-        if r_ts > 10_000_000_000:
-            r_ts //= 1000
+        r_ts = _norm_epoch_secs(r["create_time"])
         r_root = str(r["root_id"] or "").strip()
         r_parent = str(r["parent_id"] or "").strip()
-        age_secs = max(0, now_ts - r_ts) if r_ts > 0 else 999999
+        age_secs = max(0, int(now_ts - r_ts)) if r_ts > 0.0 else 999999
+        after_target = _is_owner_after_target(r_id, mid, r_ts)
 
         matched_reason = None
         if chat_type in (0, 1):  # P2P (or unknown)
-            if q_db_id is not None and r_id > q_db_id:
+            if after_target:
                 matched_reason = "owner_replied_after_quoted_msg"
-            elif age_secs <= live_guard_secs:
+            elif (not enforce_strict_after) and age_secs <= live_guard_secs:
                 matched_reason = f"owner_active_in_p2p_within_{live_guard_secs}s"
         else:  # GROUP / TOPIC_GROUP
             # An owner message explicitly summoning AI/bot is not a manual human takeover
@@ -2880,18 +2988,18 @@ def _check_owner_live_chat_guard(
                 continue
             if reply_in_thread and effective_root_id:
                 if r_root == str(effective_root_id):
-                    if q_db_id is not None and r_id > q_db_id:
+                    if after_target:
                         matched_reason = "owner_replied_in_same_topic"
-                    elif age_secs <= live_guard_secs:
+                    elif (not enforce_strict_after) and age_secs <= live_guard_secs:
                         # Only block if AI/bot has NOT already replied after this owner turn
-                        if not (latest_ai_topic_id > r_id and (q_db_id is None or q_db_id > r_id)):
+                        if not (latest_ai_topic_id > r_id and (ref_db_id is None or ref_db_id > r_id)):
                             matched_reason = "owner_replied_in_same_topic"
             else:
                 same_target = (quote_id and r_parent == str(quote_id)) or (
                     effective_root_id and r_root == str(effective_root_id)
                 )
                 if same_target and (
-                    (q_db_id is not None and r_id > q_db_id) or age_secs <= live_guard_secs
+                    after_target or ((not enforce_strict_after) and age_secs <= live_guard_secs)
                 ):
                     matched_reason = "owner_replied_to_same_message"
 
@@ -2900,6 +3008,7 @@ def _check_owner_live_chat_guard(
                 {
                     "id": r_id,
                     "msg_id": mid,
+                    "create_time": r_ts,
                     "time": format_ts(r_ts),
                     "age_secs": age_secs,
                     "reason": matched_reason,
@@ -2979,6 +3088,8 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
             reply_in_thread,
             int(getattr(args, "live_guard_secs", 180)),
             reply_to_msg_id=getattr(args, "guard_reply_to", None) or args.quote,
+            only_block_after_message=not bool(getattr(args, "guard_any_recent", False)),
+            after_ts=getattr(args, "guard_after_ts", None),
         )
 
     if not args.execute:
@@ -3111,7 +3222,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=cmd_status)
 
     sp = sub.add_parser("ensure-listener", help="Ensure receive-only `larkx.cli listen` is running")
-    sp.add_argument("--wait-secs", type=float, default=12.0, help="Seconds to wait for WS connection")
+    sp.add_argument("--wait-secs", type=float, default=25.0, help="Seconds to wait for WS connection (default: 25.0)")
     sp.set_defaults(fn=cmd_ensure_listener)
 
     sp = sub.add_parser("stop-listener", help="Stop running `larkx.cli listen` daemon(s)")
@@ -3199,6 +3310,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-auto-at", action="store_true", help="Disable automatic @mention of quoted sender in group chats")
     sp.add_argument("--live-guard-secs", type=int, default=180, help="Abort send if owner manually replied in this chat within N seconds (0 to disable)")
     sp.add_argument("--guard-reply-to", default=None, help="Original msg_id being replied to (for accurate live_chat_guard when --quote is omitted in topics)")
+    sp.add_argument("--guard-after-ts", type=float, default=None, help="Unix timestamp (seconds or ms) of trigger event for live_chat_guard strict-after checks")
+    sp.add_argument("--guard-any-recent", action="store_true", help="Fallback live_chat_guard to block on any owner reply within --live-guard-secs (disables only_block_after_message)")
     sp.add_argument("--force-after-owner", action="store_true", help="Override pre-send live_chat_guard (ONLY use on explicit owner_ai_summon)")
     sp.add_argument("--idempotency-key", default=None, help="Idempotency key (lark-cli, max 50 chars)")
     tg = sp.add_mutually_exclusive_group(required=True)

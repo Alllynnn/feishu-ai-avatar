@@ -20,10 +20,11 @@
       "stale_heartbeat_secs": 180,
       "startup_grace_secs": 90,
       "restart_cooldown_secs": 300,
-      "readonly_db_window_secs": 120
+      "readonly_db_window_secs": 120,
+      "note": "Compatible with upstream larkx 2.1.0: degrades gracefully to process-liveness check when listener_health.json is absent; restarts on process exit, AUTH_EXPIRED, readonly DB handle, or stale heartbeat when listener_health.json is present."
     },
     "incremental_backfill": {
-      "enabled": true,
+      "enabled": false,
       "interval_secs": 75,
       "feed_count": 40,
       "max_chats_per_run": 6,
@@ -32,7 +33,8 @@
       "detect_interior_gaps": true,
       "gap_window_positions": 10,
       "gap_active_window_secs": 1800,
-      "error_backoff_max_secs": 600
+      "error_backoff_max_secs": 600,
+      "note": "Disabled by default for upstream larkx 2.1.0 compatibility (requires enhanced LarkAgentX client.pull_active_feed / get_chats_info). setup.py enables it automatically when supported."
     },
     "always_watch_chat_ids": [],
     "ignore_chat_ids": []
@@ -77,8 +79,17 @@
       "云文档助手",
       "飞书日历",
       "审批",
-      "考勤打卡"
-    ]
+      "考勤打卡",
+      "Pin了",
+      "飞书安全",
+      "任务助手",
+      "日程助手",
+      "消息通知",
+      "服务台通知",
+      "系统通知"
+    ],
+    "ignored_senders": [],
+    "system_bot_names": []
   },
   "reaction_watch": {
     "enabled": true,
@@ -133,11 +144,12 @@
     "group_only_on_our_messages_or_active_topics": true,
     "max_event_age_secs": 3600,
     "fallback_poll": {
-      "enabled": true,
+      "enabled": false,
       "interval_secs": 90,
       "lookback_secs": 86400,
       "max_messages_per_run": 30,
-      "error_backoff_max_secs": 600
+      "error_backoff_max_secs": 600,
+      "note": "Disabled by default for upstream larkx 2.1.0 compatibility (requires enhanced LarkAgentX client.pull_reactions / storage.save_reaction). setup.py enables it automatically when supported."
     }
   },
   "master_thread_id": "",
@@ -207,7 +219,8 @@
     "live_chat_guard": {
       "enabled": true,
       "window_secs": 180,
-      "rule": "Three-stage live_chat_guard (daemon enqueue + router_state pull + feishu_reply zero-second pre-send): if the human owner recently sent a manual message in the same P2P chat or group topic, AI stays completely silent."
+      "only_block_after_message": true,
+      "rule": "Three-stage live_chat_guard (daemon enqueue/flush + router_state pull + feishu_reply zero-second pre-send): when only_block_after_message is true, blocks only if the human owner manually sent a newer message AFTER the inbound message; falls back to window_secs only when no target message reference is provided."
     },
     "reply_threading_policy": {
       "force_topic_chat_ids": [],

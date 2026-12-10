@@ -15,12 +15,13 @@ import argparse
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Union
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -59,6 +60,239 @@ def _prompt_bool(label: str, default: bool = False) -> bool:
 
 def _write_secure(path: Path, content: str, mode: int = 0o600) -> None:
     platform_compat.atomic_write_text(path, content, mode=mode)
+
+
+_MAX_INSPECT_BYTES = 512 * 1024
+_AUTOMATION_KEYWORD_RE = re.compile(r"(lark|feishu|飞书)", re.IGNORECASE)
+_AUTOMATION_ALLOWED_KEYS = frozenset({"name", "status", "prompt", "command", "enabled"})
+_AUTOMATION_SECRET_KEY_TOKENS = ("secret", "token", "key", "password", "cookie", "auth")
+_AUTOMATION_PAUSED_VALUES = frozenset({"paused", "disabled", "inactive"})
+_AUTOMATION_ACTIVE_VALUES = frozenset({"active", "enabled", "running"})
+
+
+def _strip_toml_scalar(raw_val: str) -> str:
+    """Extract a simple TOML scalar string/bool value without evaluating expressions."""
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] in ('"', "'"):
+        q = val[0]
+        if len(val) >= 6 and val[:3] == q * 3:
+            end = val.find(q * 3, 3)
+            return val[3:end] if end != -1 else val[3:]
+        end = val.find(q, 1)
+        return val[1:end] if end != -1 else val[1:]
+    # Unquoted scalar: strip inline comment
+    if "#" in val:
+        val = val.split("#", 1)[0]
+    return val.strip()
+
+
+def _unclosed_multiline_delim(raw_val: str) -> Optional[str]:
+    """Return triple-quote delimiter if `raw_val` opens a multi-line TOML string not closed on the same line."""
+    v = raw_val.lstrip()
+    for delim in ('"""', "'''"):
+        if v.startswith(delim):
+            rest = v[3:]
+            if delim not in rest:
+                return delim
+            return None
+    return None
+
+
+def _read_text_bounded(path: Path, max_bytes: int = _MAX_INSPECT_BYTES) -> str:
+    try:
+        if not path.is_file():
+            return ""
+        with open(path, "rb") as f:
+            raw = f.read(max_bytes)
+        return raw.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _locate_larkx_package_dir(larkx_dir: Union[Path, str]) -> Optional[Path]:
+    """Locate the read-only `larkx` package directory without importing or executing code."""
+    base = Path(larkx_dir).expanduser()
+    if not base.exists():
+        return None
+    direct_candidates = [
+        base / "larkx",
+        base / "src" / "larkx",
+        base / ".venv" / "Lib" / "site-packages" / "larkx",
+        base / "venv" / "Lib" / "site-packages" / "larkx",
+    ]
+    for cand in direct_candidates:
+        if cand.is_dir():
+            return cand
+    for venv_name in (".venv", "venv"):
+        lib_dir = base / venv_name / "lib"
+        if lib_dir.is_dir():
+            for py_dir in sorted(lib_dir.glob("python*")):
+                cand = py_dir / "site-packages" / "larkx"
+                if cand.is_dir():
+                    return cand
+    return None
+
+
+def detect_larkx_capabilities(larkx_dir: Union[Path, str]) -> Dict[str, Any]:
+    """Read-only inspection of a local LarkAgentX checkout/venv to distinguish upstream vs enhanced builds.
+
+    Never imports or executes any code from `larkx_dir`.
+    """
+    pkg_dir = _locate_larkx_package_dir(larkx_dir)
+    if pkg_dir is None:
+        return {
+            "found": False,
+            "package_dir": "",
+            "tier": "unknown",
+            "listener_health": False,
+            "incremental_backfill": False,
+            "reaction_watch_fallback": False,
+            "refetch_by_ids": False,
+        }
+
+    client_txt = _read_text_bounded(pkg_dir / "client.py")
+    storage_txt = _read_text_bounded(pkg_dir / "storage.py")
+    health_sources = [
+        _read_text_bounded(pkg_dir / name)
+        for name in ("cli.py", "ws.py", "listener.py", "health.py")
+    ]
+    health_blob = "\n".join(health_sources)
+
+    has_listener_health = "listener_health" in health_blob
+    has_incremental_backfill = bool(
+        re.search(r"\bdef\s+pull_active_feed\b", client_txt)
+        and re.search(r"\bdef\s+get_chats_info\b", client_txt)
+    )
+    has_reaction_fallback = bool(
+        re.search(r"\bdef\s+pull_reactions\b", client_txt)
+        and re.search(r"\bdef\s+save_reaction\b", storage_txt)
+    )
+    has_refetch_by_ids = bool(re.search(r"\bdef\s+pull_messages_by_ids\b", client_txt))
+
+    is_enhanced = any((has_listener_health, has_incremental_backfill, has_reaction_fallback))
+    return {
+        "found": True,
+        "package_dir": str(pkg_dir),
+        "tier": "enhanced" if is_enhanced else "standard",
+        "listener_health": has_listener_health,
+        "incremental_backfill": has_incremental_backfill,
+        "reaction_watch_fallback": has_reaction_fallback,
+        "refetch_by_ids": has_refetch_by_ids,
+    }
+
+
+def detect_conflicting_automations(home_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Scan `~/.codex/automations` strictly for `automation.toml` files without reading secrets.
+
+    - Only opens files named `automation.toml` (ignores sibling `.toml` files such as `secrets.toml`).
+    - Streams the entire file line-by-line (no 32 KiB truncation) so trailing `status = "PAUSED"`
+      is always parsed accurately.
+    - Skips any key whose name suggests credentials (`secret`, `token`, `key`, `password`, `cookie`, `auth`),
+      inspecting only `name`, `status`, `prompt`, `command`, and `enabled`.
+    - Returns a list of dicts: `{"path": Path, "name": str, "status": "active" | "unknown"}`.
+      Entries explicitly marked `PAUSED` / `DISABLED` / `INACTIVE` or `enabled = false` are excluded.
+    """
+    home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    auto_root = home / ".codex" / "automations"
+    if not auto_root.is_dir():
+        return []
+
+    candidates: List[Dict[str, Any]] = []
+    seen: set[Path] = set()
+    for pat in ("automation.toml", "*/automation.toml"):
+        for path in sorted(auto_root.glob(pat)):
+            if not path.is_file() or path in seen:
+                continue
+            seen.add(path)
+            parent_match = bool(
+                path.parent != auto_root and _AUTOMATION_KEYWORD_RE.search(path.parent.name)
+            )
+            keyword_matched = parent_match
+            parsed_name = ""
+            status_state = "unknown"
+            multiline_delim: Optional[str] = None
+            multiline_key: Optional[str] = None
+
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    for raw_line in f:
+                        if multiline_delim is not None:
+                            closing_idx = raw_line.find(multiline_delim)
+                            chunk = raw_line[:closing_idx] if closing_idx != -1 else raw_line
+                            if multiline_key in ("name", "prompt", "command") and _AUTOMATION_KEYWORD_RE.search(chunk):
+                                keyword_matched = True
+                            if closing_idx != -1:
+                                multiline_delim = None
+                                multiline_key = None
+                            continue
+
+                        stripped = raw_line.strip()
+                        if not stripped or stripped.startswith("#") or stripped.startswith("["):
+                            continue
+                        if "=" not in stripped:
+                            continue
+                        raw_key, raw_val = stripped.split("=", 1)
+                        key = raw_key.strip().strip('"').strip("'").lower()
+                        unclosed = _unclosed_multiline_delim(raw_val)
+
+                        # Never inspect values of keys that may contain credentials
+                        if any(tok in key for tok in _AUTOMATION_SECRET_KEY_TOKENS):
+                            if unclosed is not None:
+                                multiline_delim = unclosed
+                                multiline_key = None
+                            continue
+
+                        if key not in _AUTOMATION_ALLOWED_KEYS:
+                            if unclosed is not None:
+                                multiline_delim = unclosed
+                                multiline_key = None
+                            continue
+
+                        if unclosed is not None:
+                            multiline_delim = unclosed
+                            multiline_key = key
+                            first_chunk = raw_val.lstrip()[3:]
+                            if key in ("name", "prompt", "command") and _AUTOMATION_KEYWORD_RE.search(first_chunk):
+                                keyword_matched = True
+                            continue
+
+                        scalar = _strip_toml_scalar(raw_val)
+                        if key == "status":
+                            low_st = scalar.lower()
+                            if low_st in _AUTOMATION_PAUSED_VALUES:
+                                status_state = "paused"
+                            elif low_st in _AUTOMATION_ACTIVE_VALUES:
+                                status_state = "active"
+                        elif key == "enabled":
+                            low_en = scalar.lower()
+                            if low_en == "false":
+                                status_state = "paused"
+                            elif low_en == "true" and status_state != "paused":
+                                status_state = "active"
+                        elif key == "name":
+                            if scalar:
+                                parsed_name = scalar
+                            if _AUTOMATION_KEYWORD_RE.search(scalar):
+                                keyword_matched = True
+                        elif key in ("prompt", "command"):
+                            if _AUTOMATION_KEYWORD_RE.search(scalar):
+                                keyword_matched = True
+            except OSError:
+                continue
+
+            if status_state == "paused":
+                continue
+            if keyword_matched:
+                candidates.append(
+                    {
+                        "path": path,
+                        "name": parsed_name or path.parent.name,
+                        "status": status_state,
+                    }
+                )
+    return candidates
 
 
 def render_launchagent_plist(
@@ -113,6 +347,15 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
             str(pythonw) if has_pythonw else f"Not found next to {sys.executable} (will fall back to python.exe)",
             warn_only=True,
         )
+        is_admin = platform_compat.is_windows_admin()
+        check(
+            "Windows privilege level (standard user recommended)",
+            not is_admin,
+            "Standard user (recommended)"
+            if not is_admin
+            else "Running as Administrator — switch to a standard (non-admin) PowerShell window to avoid elevated orphan listener processes that standard CIM cannot inspect or stop",
+            warn_only=True,
+        )
 
     cfg_exists = config_path.is_file()
     cfg_data: Dict[str, Any] = {}
@@ -138,6 +381,45 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
         f"{larkx_dir} ({larkx_venv})" if has_larkx_venv else f"Not found at {larkx_dir} (set LARKX_DIR)",
         warn_only=True,
     )
+    lx_caps = detect_larkx_capabilities(larkx_dir)
+    if lx_caps["found"]:
+        tier_label = (
+            "enhanced (custom extensions detected)"
+            if lx_caps["tier"] == "enhanced"
+            else "standard upstream (e.g. larkx 2.1.0)"
+        )
+        cap_flags = [
+            f"health={'yes' if lx_caps['listener_health'] else 'no'}",
+            f"backfill={'yes' if lx_caps['incremental_backfill'] else 'no'}",
+            f"reaction_poll={'yes' if lx_caps['reaction_watch_fallback'] else 'no'}",
+        ]
+        check(
+            "LarkAgentX capability tier",
+            True,
+            f"{tier_label} [{', '.join(cap_flags)}] ({lx_caps['package_dir']})",
+            warn_only=True,
+        )
+        bf_enabled = bool(((cfg_data.get("listener") or {}).get("incremental_backfill") or {}).get("enabled", False))
+        rf_enabled = bool(((cfg_data.get("reaction_watch") or {}).get("fallback_poll") or {}).get("enabled", False))
+        mismatch_items: List[str] = []
+        if bf_enabled and not lx_caps["incremental_backfill"]:
+            mismatch_items.append("listener.incremental_backfill.enabled=true")
+        if rf_enabled and not lx_caps["reaction_watch_fallback"]:
+            mismatch_items.append("reaction_watch.fallback_poll.enabled=true")
+        if mismatch_items:
+            check(
+                "LarkAgentX config compatibility",
+                False,
+                f"Enabled features require enhanced larkx: {', '.join(mismatch_items)} — set to false for standard upstream larkx",
+                warn_only=True,
+            )
+    else:
+        check(
+            "LarkAgentX capability tier",
+            False,
+            f"Unable to locate larkx package under {larkx_dir}",
+            warn_only=True,
+        )
     larkx_env_file = larkx_dir / ".env"
     if larkx_env_file.is_file():
         lx_env = avatar_paths.load_dotenv_file(larkx_env_file)
@@ -177,6 +459,29 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
         "Configured" if gate_key else "Not set (will run Layer-1 deterministic rules + fail-open)",
         warn_only=True,
     )
+
+    legacy_automations = detect_conflicting_automations()
+    if legacy_automations:
+        formatted = []
+        for entry in legacy_automations[:5]:
+            p = entry["path"] if isinstance(entry, dict) else entry
+            st = entry.get("status", "unknown") if isinstance(entry, dict) else "unknown"
+            label = f"{p.parent.name}/{p.name}" if p.parent.name != "automations" else p.name
+            formatted.append(f"{label}(status={st})")
+        sample_names = ", ".join(formatted)
+        check(
+            "Conflicting legacy polling automations",
+            False,
+            f"Found {len(legacy_automations)} candidate(s) under ~/.codex/automations ({sample_names}) — disable/pause old scheduled Feishu polling before enabling the real-time daemon to avoid duplicate replies",
+            warn_only=True,
+        )
+    else:
+        check(
+            "Conflicting legacy polling automations",
+            True,
+            "None detected under ~/.codex/automations",
+            warn_only=True,
+        )
 
     print("")
     if ok_all:
@@ -272,6 +577,9 @@ def main() -> int:
         cfg["listener"]["state_file"] = str(state_dir / "cursor.json")
         cfg["listener"]["push_state_file"] = str(state_dir / "lane-push-state.json")
         cfg["listener"]["log_file"] = str(log_path)
+        lx_caps = detect_larkx_capabilities(larkx_dir)
+        cfg["listener"]["incremental_backfill"]["enabled"] = bool(lx_caps["incremental_backfill"])
+        cfg["reaction_watch"]["fallback_poll"]["enabled"] = bool(lx_caps["reaction_watch_fallback"])
         cfg["decision_gate"]["base_url"] = gate_base_url
         cfg["decision_gate"]["model"] = gate_model
         cfg["decision_gate"]["env_file"] = str(env_path)
@@ -282,7 +590,11 @@ def main() -> int:
         cfg["auto_shard_pool"]["auto_bindings_file"] = str(state_dir / "auto-bindings.json")
         cfg["pmo_collaboration"]["dispatch_log_file"] = str(state_dir / "dispatch-log.jsonl")
         config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"[OK]   Wrote {config_path}")
+        print(
+            f"[OK]   Wrote {config_path} "
+            f"(larkx tier={lx_caps['tier']}, incremental_backfill={lx_caps['incremental_backfill']}, "
+            f"reaction_fallback_poll={lx_caps['reaction_watch_fallback']})"
+        )
 
     # 2. Generate .env (chmod 600)
     if env_path.is_file() and not args.force:
